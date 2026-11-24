@@ -9,6 +9,7 @@ playhead seek/highlight, widget-local storage) by driving the duration
 verify_recordings_widget.py accepts not exercising real playback."""
 import importlib.util
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -184,6 +185,78 @@ with tempfile.TemporaryDirectory() as tmp:
 
     w.close()
     w2.close()
+
+# -- a real crash, reported live: two picked tracks from very different
+# real-world times (the four pickers are independent -- nothing stops
+# this) can put a still-"measuring…" track's own start astronomically
+# far outside the current (tiny) span, which used to overflow Qt's
+# 32-bit drawLine/drawText int arguments (OverflowError) once the
+# resulting pixel coordinate passed roughly +/-2.1 billion.
+#
+# Run in a SEPARATE PROCESS, not inline: confirmed directly that the
+# pre-fix code doesn't just raise a catchable Python OverflowError --
+# once PyQt's paintEvent override raises partway through issuing
+# QPainter commands, the C++ painting state is left inconsistent and
+# the whole process later aborts (SIGABRT), regardless of whether
+# Python code here wraps the call in a try/except. A subprocess crash
+# is reported as a nonzero/negative return code, not an exception this
+# process could catch -- which also means this is the only way to keep
+# the regression from taking the rest of this script's own checks down
+# with it.
+with tempfile.TemporaryDirectory() as tmp2:
+    desk_dir2 = Path(tmp2)
+    service2 = RecorderService(launcher=lambda *a: None, app_locator=lambda: None)
+    service2.configure(lambda: desk_dir2, None)
+
+    recordings_dir2 = service2.recordings_dir()
+    now_path = recordings_dir2 / "screen-20261123-170000.mp4"
+    _touch_media(now_path, offset_s=0, with_sidecar=True)  # "now", duration never probed below
+
+    pool2 = service2.pool_dir()
+    old_start_ms = int((time.time() - 60 * 86_400) * 1000)  # 60 days ago
+    transcript_pool.append_segment(
+        pool2,
+        transcript_pool.Segment(session="rec-old", seq=0, start_ms=old_start_ms, end_ms=old_start_ms + 500, text="hi", final=True),
+    )
+
+    repro_script = f"""
+import os, sys
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, {str(REPO_ROOT / "src")!r})
+import desk.shell.window
+from PyQt6.QtWidgets import QApplication
+app = QApplication(sys.argv)
+from desk.recorder_service import RecorderService
+from desk.shell import current_context
+import importlib.util
+spec = importlib.util.spec_from_file_location("video_timeline_widget", {str(REPO_ROOT / "desk_widgets/video_timeline/widget.py")!r})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+service = RecorderService(launcher=lambda *a: None, app_locator=lambda: None)
+service.configure(lambda: __import__("pathlib").Path({str(desk_dir2)!r}), None)
+current_context.set_recorder_service(service)
+w = module.build()
+w._pickers["screen"].setCurrentIndex(1)
+app.processEvents()
+w._pickers["transcript"].setCurrentIndex(1)
+app.processEvents()
+assert w._ruler.span()[1] - w._ruler.span()[0] < 10_000, "repro precondition: span should be tiny"
+assert w._tracks["screen"].start_ms - w._ruler.span()[1] > 1_000_000_000, "repro precondition: start should be far outside the span"
+w._ruler.resize(960, 200)
+w.grab()  # forces a real paintEvent, not just a scheduled update()
+w._ruler.set_playhead(w._tracks["screen"].start_ms)  # the user's exact crash site
+w.grab()
+print("REPRO_SURVIVED")
+"""
+    result = subprocess.run([sys.executable, "-c", repro_script], capture_output=True, text=True, timeout=30)
+    check(
+        "the far-apart repro's own preconditions held (tiny span, wildly-out-of-span start)",
+        "AssertionError" not in result.stderr,
+    )
+    check(
+        "painting a wildly-out-of-span track no longer crashes the process",
+        result.returncode == 0 and "REPRO_SURVIVED" in result.stdout,
+    )
 
 print()
 print(f"{passed} passed, {failed} failed")

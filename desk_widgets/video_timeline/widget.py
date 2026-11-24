@@ -64,6 +64,19 @@ _RULER_ROW_PX = 28
 # own "measuring…" text painted at its start position lands directly
 # on top of its row's label.
 _LABEL_COLUMN_PX = 74
+# The four pickers are independent (TODO 9493c8d's own design decision
+# -- nothing ties a "session" together), so nothing stops picking
+# recordings from very different real-world times: one track's own
+# start/end can then lie far outside the current span (e.g. a track
+# still "measuring…" -- duration not known yet, or never resolved at
+# all for an in-progress/corrupt file -- next to a transcript whose own
+# span is only a few seconds). ms_to_x's unclamped math turns that into
+# an astronomically large pixel coordinate; Qt's own int-based paint
+# calls (drawLine/drawText) take a C `int` (32-bit) and raise
+# OverflowError past roughly +/-2.1 billion -- confirmed live, a real
+# crash, not a hypothetical. Clamp well inside that range: nothing
+# real ever needs a pixel position anywhere near this far off-screen.
+_SAFE_PX = 1_000_000.0
 
 
 def _format_ms(ms: int) -> str:
@@ -221,7 +234,13 @@ class _TimelineRuler(QWidget):
 
     def ms_to_x(self, ms: int) -> float:
         span = max(1, self._span_end_ms - self._span_start_ms)
-        return self._axis_left() + self._usable_width() * (ms - self._span_start_ms) / span
+        x = self._axis_left() + self._usable_width() * (ms - self._span_start_ms) / span
+        # See _SAFE_PX's own comment: every caller (ticks, bars,
+        # "measuring…"/"~" text, the playhead) computes its pixel
+        # position through here, so clamping at this one choke point
+        # covers all of them rather than needing it re-applied at
+        # each call site.
+        return max(-_SAFE_PX, min(_SAFE_PX, x))
 
     def x_to_ms(self, x: float) -> int:
         span = max(1, self._span_end_ms - self._span_start_ms)

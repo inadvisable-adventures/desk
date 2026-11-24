@@ -13279,7 +13279,29 @@ de16076. COMPLETED: moved the tempui changelog (`CURRENT_TAGS`, `_BREAKING_CHANG
    `verify_speech_transcription.py` — both confirmed flaky, pass clean on a stashed
    pre-change tree; `verify_widget_error_indicator.py` — failed on `OSError: No space
    left on device`, this machine's `/` was at 100% capacity during the run, unrelated
-   to this change). No slicing/moving (TODO `aa42619`) or DSL (TODO `5e747da`) yet.
+   to this change).
+
+   **Follow-up crash, reported by the user after the above:** `OverflowError: argument
+   3 overflowed` from `_TimelineRuler.paintEvent`'s playhead `drawLine`. Root cause:
+   the four pickers are independent by design, so nothing stops picking recordings
+   from very different real-world times -- a still-"measuring…" track's own start can
+   then land astronomically far outside the current (tiny) span, and `ms_to_x`'s
+   unclamped math turned that into a pixel coordinate past Qt's 32-bit int range for
+   `drawLine`/`drawText`. Confirmed directly (via `git stash` on a throwaway repro)
+   that this isn't just a catchable Python exception -- once `paintEvent` raises
+   partway through issuing `QPainter` commands, the C++ painting state is left
+   inconsistent and the whole process later aborts (`SIGABRT`) regardless of any
+   Python-level try/except, matching "we had a crash" rather than a logged error.
+   Fixed by clamping `ms_to_x`'s return value to `_SAFE_PX` (1,000,000 px either
+   side) -- the one choke point every caller (ticks, bars, "measuring…"/"~" text, the
+   playhead) computes its position through. New regression test in
+   `verify_video_timeline_widget.py` runs the repro in a **subprocess** (not inline),
+   since an inline try/except can't catch the pre-fix process abort either --
+   confirmed the new check fails cleanly (not a hard crash) against the pre-fix
+   code, and passes against the fix. Full `tests/verify/` suite (258 scripts)
+   re-run clean a second time (the 3 failures above did not recur -- confirms they
+   were flaky/environmental, not caused by this change). No slicing/moving (TODO
+   `aa42619`) or DSL (TODO `5e747da`) yet.
 
 5e747da. Design the video-compositing DSL that the video timeline widget's
    editable mode (TODO `aa42619`) will write out: what it specifies (which
