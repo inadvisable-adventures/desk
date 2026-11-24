@@ -113,6 +113,20 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a track's end is unknown until duration is known", track.end_ms is None)
     check("play stays disabled while end_ms is unknown", not w._play_button.isEnabled())
 
+    # Found live (a real placed instance against an actual in-progress
+    # DeskRecorder session): a track whose own start is near the left
+    # edge of the span -- true of whichever track happens to define
+    # span_start, "measuring…" or not -- painted its own "measuring…"/
+    # "~" text directly on top of that row's fixed label, since both
+    # started at x=0. Regression check: the time axis itself (where
+    # ms_to_x places anything) must never start to the left of the
+    # reserved label column.
+    w._ruler.resize(1000, 200)  # a width _recompute_span/paintEvent alone wouldn't otherwise need
+    check(
+        "the time axis starts clear of the fixed label column (no label/measuring-text overlap)",
+        w._ruler.ms_to_x(w._ruler.span()[0]) >= module._LABEL_COLUMN_PX,
+    )
+
     w._on_duration_known("screen", 30_000)
     check("durationChanged resolves end_ms = start + duration", w._tracks["screen"].end_ms == exact_screen_start + 30_000)
     check("play becomes enabled once a track has a known span", w._play_button.isEnabled())

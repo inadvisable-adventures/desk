@@ -13259,13 +13259,23 @@ de16076. COMPLETED: moved the tempui changelog (`CURRENT_TAGS`, `_BREAKING_CHANG
    takes a `QTextEdit.ExtraSelection`, not a `QPlainTextEdit.ExtraSelection`, which
    doesn't exist).
    Tests: `verify_recording_catalog.py` (12, new), `verify_video_timeline_widget.py`
-   (31, new), `verify_recordings_widget.py` (27, re-run clean after the extraction),
+   (32, new), `verify_recordings_widget.py` (27, re-run clean after the extraction),
    `verify_no_raw_qcombobox.py`, `verify_project_python_widgets.py`,
    `verify_project_python_widget_staleness.py` (all re-run clean). Headless-verified
-   only (no real decodable video; duration/alignment math driven directly, matching
-   `verify_recordings_widget.py`'s own accepted limitation) — not run against a real
-   DeskRecorder.app recording or a live Desk. Ran the full `tests/verify/` suite
-   (258 scripts): 3 unrelated pre-existing failures (`verify_shared_document_editor_base.py`,
+   (no real decodable video there; duration/alignment math driven directly, matching
+   `verify_recordings_widget.py`'s own accepted limitation) **and placed live** (this
+   Desk was already open on this project, with a real in-progress DeskRecorder
+   session to test against via `desk_place_widget`'s seeded `state`): confirmed
+   real screen/camera/transcript data renders, aligns, and seeks correctly, and
+   confirmed the already-documented "an in-progress recording's MP4 has no `moov`
+   atom yet" limitation (`LEARNINGS.md`) applies here exactly as it does to
+   `recordings`/`video_player` -- not a bug in this widget. The live screenshot did
+   catch one real bug headless testing missed: a track's "measuring…"/"~" text,
+   painted at its own start position, landed directly on top of that row's fixed
+   label whenever that track defined the left edge of the span. Fixed by reserving
+   a `_LABEL_COLUMN_PX` column the time axis never starts left of; added a geometric
+   regression check for it. Ran the full `tests/verify/` suite (258 scripts): 3
+   unrelated pre-existing failures (`verify_shared_document_editor_base.py`,
    `verify_speech_transcription.py` — both confirmed flaky, pass clean on a stashed
    pre-change tree; `verify_widget_error_indicator.py` — failed on `OSError: No space
    left on device`, this machine's `/` was at 100% capacity during the run, unrelated

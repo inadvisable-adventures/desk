@@ -56,6 +56,14 @@ TRACK_LABELS = {"screen": "Screen", "camera": "Camera", "audio": "Audio", "trans
 FILE_KINDS = ("screen", "camera", "audio")
 _RULER_MARGIN_PX = 8
 _RULER_ROW_PX = 28
+# Width reserved for each row's own fixed label (e.g. "Screen"), so the
+# time axis (ticks, bars, "measuring…"/"~" annotations) never starts
+# so close to the left edge that it collides with that text -- it
+# always does for whichever track happens to start at (or near) the
+# left of the current span, confirmed live: without this, a track's
+# own "measuring…" text painted at its start position lands directly
+# on top of its row's label.
+_LABEL_COLUMN_PX = 74
 
 
 def _format_ms(ms: int) -> str:
@@ -205,16 +213,19 @@ class _TimelineRuler(QWidget):
         self._span_start_ms = min(starts)
         self._span_end_ms = max(max(ends), self._span_start_ms + 1)
 
+    def _axis_left(self) -> float:
+        return _RULER_MARGIN_PX + _LABEL_COLUMN_PX
+
     def _usable_width(self) -> float:
-        return max(1.0, self.width() - 2 * _RULER_MARGIN_PX)
+        return max(1.0, self.width() - self._axis_left() - _RULER_MARGIN_PX)
 
     def ms_to_x(self, ms: int) -> float:
         span = max(1, self._span_end_ms - self._span_start_ms)
-        return _RULER_MARGIN_PX + self._usable_width() * (ms - self._span_start_ms) / span
+        return self._axis_left() + self._usable_width() * (ms - self._span_start_ms) / span
 
     def x_to_ms(self, x: float) -> int:
         span = max(1, self._span_end_ms - self._span_start_ms)
-        frac = min(1.0, max(0.0, (x - _RULER_MARGIN_PX) / self._usable_width()))
+        frac = min(1.0, max(0.0, (x - self._axis_left()) / self._usable_width()))
         return int(self._span_start_ms + frac * span)
 
     def paintEvent(self, event) -> None:
@@ -242,7 +253,7 @@ class _TimelineRuler(QWidget):
         }
         for kind in TRACK_KINDS:
             track = self._tracks.get(kind)
-            label_rect = QRectF(_RULER_MARGIN_PX, row_top, 70, _RULER_ROW_PX)
+            label_rect = QRectF(_RULER_MARGIN_PX, row_top, _LABEL_COLUMN_PX - _RULER_MARGIN_PX, _RULER_ROW_PX)
             painter.setPen(self.palette().text().color())
             painter.drawText(label_rect, int(Qt.AlignmentFlag.AlignVCenter), TRACK_LABELS[kind])
             if track is not None:
