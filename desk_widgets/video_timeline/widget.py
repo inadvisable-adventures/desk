@@ -30,16 +30,20 @@ import os
 # -backend close hang). Idempotent (`setdefault`).
 os.environ.setdefault("QT_MEDIA_BACKEND", "darwin")
 
+import html  # noqa: E402
 import logging  # noqa: E402
+import struct  # noqa: E402
+import wave  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from PyQt6.QtCore import QRectF, Qt, QTimer, QUrl, pyqtSignal  # noqa: E402
-from PyQt6.QtGui import QColor, QPainter  # noqa: E402
+from PyQt6.QtCore import QRectF, QSizeF, Qt, QTimer, QUrl, pyqtSignal  # noqa: E402
+from PyQt6.QtGui import QColor, QFontMetrics, QImage, QPainter  # noqa: E402
 from PyQt6.QtMultimedia import QMediaPlayer  # noqa: E402
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget  # noqa: E402
 
 from desk import recording_catalog, transcript_pool  # noqa: E402
+from desk.geometry import fit_rect  # noqa: E402
 from desk.recorder_service import RecorderError, RecorderService  # noqa: E402
 from desk.shell import current_context  # noqa: E402
 from desk.widget_logs import format_time_iso  # noqa: E402
@@ -74,8 +78,31 @@ _MIN_VIEW_SPAN_MS = 1_000
 _MAX_VIEW_SPAN_MULTIPLIER = 4
 _WHEEL_ZOOM_FACTOR = 0.85
 # A mouse-down that never moves more than this many pixels is a plain
-# query click, not a pan -- the two share the same button/gesture.
+# query click, not a pan/box-select -- all three share the same
+# button/gesture.
 _DRAG_THRESHOLD_PX = 4
+# Tool modes a drag can mean, chosen via the toolbar's two buttons.
+TOOL_PAN = "pan"
+TOOL_BOX_ZOOM = "box_zoom"
+# A "nice" ladder of human tick intervals (seconds/minutes/hours/days),
+# so ruler ticks land on round moments in time rather than evenly
+# dividing whatever the current view happens to be -- see
+# _nice_tick_interval_ms's own docstring for why that distinction
+# matters once the view can pan/zoom.
+_TICK_INTERVALS_MS = (
+    1_000, 2_000, 5_000, 10_000, 15_000, 30_000,
+    60_000, 2 * 60_000, 5 * 60_000, 10 * 60_000, 15 * 60_000, 30 * 60_000,
+    3_600_000, 2 * 3_600_000, 3 * 3_600_000, 6 * 3_600_000, 12 * 3_600_000,
+    24 * 3_600_000, 2 * 24 * 3_600_000, 7 * 24 * 3_600_000, 30 * 24 * 3_600_000,
+)
+_TICK_TARGET_MAX_COUNT = 8
+# A bar narrower than this can't legibly show a waveform/thumbnail/
+# truncated words -- it just stays a plain color fill, same as before.
+_PREVIEW_MIN_WIDTH_PX = 40
+# Roughly one waveform sample-bucket per this many pixels -- "low-res"
+# per the user's own wording; no need for more detail than the bar
+# itself can actually show.
+_WAVEFORM_PX_PER_BUCKET = 2
 
 
 def effective_start_ms(entry: "recording_catalog.Entry") -> tuple[int, bool]:
@@ -119,6 +146,14 @@ class Track:
     is_exact: bool
     end_ms: int | None = None
     segments: tuple = field(default_factory=tuple)  # transcript only, desk.transcript_pool.Segment, seq order
+    # Static bar previews (TODO 73bf5ee), populated lazily and cached
+    # here rather than in a separate dict -- this Track object is
+    # itself already the cache (see VideoTimelineWidget._cache),
+    # reused across refresh() calls, so a field on it persists exactly
+    # as long as it should.
+    thumbnail: QImage | None = None  # screen/camera only: first decoded frame
+    waveform: list[float] | None = None  # audio only: peak-per-bucket, None until computed
+    waveform_computed: bool = False  # distinguishes "not yet tried" from "tried, file didn't parse"
 
 
 def segment_covering(segments: tuple, ms: int):
@@ -159,6 +194,62 @@ def _tick_label(ms: int, view_span_ms: int) -> str:
     if view_span_ms > 24 * 3600 * 1000:
         return iso[5:16].replace("T", " ")  # "MM-DD HH:MM"
     return iso[11:19]  # "HH:MM:SS"
+
+
+def _nice_tick_interval_ms(view_span_ms: int) -> int:
+    """A human-round interval (from `_TICK_INTERVALS_MS`) such that
+    roughly `_TICK_TARGET_MAX_COUNT` or fewer ticks would cover
+    `view_span_ms`. Ticks are then drawn at **fixed multiples of this
+    interval** (see `_TimelineRuler.paintEvent`), not at fixed
+    fractions of the view -- the difference is what makes them move
+    with a pan/zoom instead of sitting at the same pixel position with
+    only their label changing (confirmed exactly that complaint
+    directly: "fixed positions with updating labels is confusing")."""
+    for interval in _TICK_INTERVALS_MS:
+        if view_span_ms / interval <= _TICK_TARGET_MAX_COUNT:
+            return interval
+    return _TICK_INTERVALS_MS[-1]
+
+
+def _compute_waveform_peaks(path: Path, bucket_count: int) -> list[float] | None:
+    """Peak amplitude (0..1) per bucket, downsampled from the file's
+    own raw PCM frames -- "approximated, low-res" per the user's own
+    wording, so a cheap peak-per-bucket scan is enough; no need for an
+    actual spectral/RMS analysis. Plain `wave` (stdlib, already a
+    dependency elsewhere here -- `desk.audio_repair`/
+    `desk.recorder_app.features`) reads it directly: every recording
+    `desk.recorder_app.features.AudioFeature` writes is 16-bit PCM, the
+    only format handled here. `None` (not an exception) for anything
+    that doesn't parse that way or has no frames -- callers fall back
+    to the plain color-fill bar, the same graceful-degradation posture
+    `effective_start_ms`'s own sidecar fallback already uses."""
+    try:
+        with wave.open(str(path), "rb") as handle:
+            if handle.getsampwidth() != 2:
+                return None
+            channels = handle.getnchannels()
+            n_frames = handle.getnframes()
+            if n_frames <= 0:
+                return None
+            raw = handle.readframes(n_frames)
+    except (OSError, wave.Error, EOFError):
+        return None
+    sample_count = len(raw) // 2
+    if sample_count <= 0:
+        return None
+    samples = struct.unpack(f"<{sample_count}h", raw[: sample_count * 2])
+    if channels > 1:
+        samples = samples[::channels]  # one channel only -- "low-res" extends to this too
+    if not samples:
+        return None
+    bucket_size = max(1, len(samples) // max(1, bucket_count))
+    peaks = []
+    for i in range(0, len(samples), bucket_size):
+        chunk = samples[i : i + bucket_size]
+        if not chunk:
+            continue
+        peaks.append(max(abs(s) for s in chunk) / 32768.0)
+    return peaks
 
 
 class _TimelineRuler(QWidget):
@@ -203,6 +294,8 @@ class _TimelineRuler(QWidget):
         self._press_pos = None
         self._press_view: tuple[int, int] | None = None
         self._dragging = False
+        self._tool_mode = TOOL_PAN
+        self._box_current_x: float | None = None  # set only while actively box-dragging
         # Stays True until the user does something that expresses their
         # own view preference (wheel-zoom, pan-drag, or a restored
         # widget-local-storage view) -- while True, every set_tracks
@@ -265,6 +358,22 @@ class _TimelineRuler(QWidget):
         self._query_ms = ms
         self.update()
 
+    def set_tool_mode(self, mode: str) -> None:
+        """TOOL_PAN (drag pans) or TOOL_BOX_ZOOM (drag draws a
+        selection rectangle; release zooms to it, per
+        mouseReleaseEvent). A plain click (no real drag) always
+        queries, in either mode -- unaffected by this."""
+        assert mode in (TOOL_PAN, TOOL_BOX_ZOOM), f"unknown tool mode {mode!r}"
+        self._tool_mode = mode
+        # Switching mid-drag would leave a half-finished pan or a
+        # dangling selection box; simplest correct behavior is to
+        # just cancel whatever gesture was in progress.
+        self._press_pos = None
+        self._press_view = None
+        self._dragging = False
+        self._box_current_x = None
+        self.update()
+
     # -- coordinate mapping -------------------------------------------
 
     def _axis_left(self) -> float:
@@ -298,16 +407,24 @@ class _TimelineRuler(QWidget):
             painter.drawText(self.rect(), int(Qt.AlignmentFlag.AlignCenter), "No recordings to show yet.")
             return
         view_span = self._view_end_ms - self._view_start_ms
-        # Time-axis ticks: absolute wall-clock labels (_tick_label), not
-        # "elapsed since the view started" -- see that helper's own
-        # docstring.
+        # Time-axis ticks: fixed, "nice" MOMENTS IN TIME (not fixed
+        # fractions of the view -- see _nice_tick_interval_ms's own
+        # docstring for why that's the fix for "ticks don't move with
+        # pan/zoom"), labeled with absolute wall-clock time
+        # (_tick_label), not "elapsed since the view started".
         painter.setPen(self.palette().mid().color())
-        tick_count = 5
-        for i in range(tick_count + 1):
-            ms = self._view_start_ms + view_span * i // tick_count
+        interval = _nice_tick_interval_ms(view_span)
+        first_tick = (self._view_start_ms // interval) * interval
+        if first_tick < self._view_start_ms:
+            first_tick += interval
+        ms = first_tick
+        drawn = 0
+        while ms <= self._view_end_ms and drawn < _TICK_TARGET_MAX_COUNT * 4:
             x = self.ms_to_x(ms)
             painter.drawLine(int(x), 0, int(x), self.height())
             painter.drawText(int(x) + 2, 12, _tick_label(ms, view_span))
+            ms += interval
+            drawn += 1
         # Four fixed rows, each holding every recording of that kind.
         row_top = _RULER_ROW_PX
         colors = {
@@ -325,10 +442,19 @@ class _TimelineRuler(QWidget):
                 if kind == "transcript":
                     for segment in track.segments:
                         x0, x1 = self.ms_to_x(segment.start_ms), self.ms_to_x(segment.end_ms)
-                        painter.fillRect(QRectF(x0, row_top + 4, max(1.0, x1 - x0), _RULER_ROW_PX - 8), color)
+                        bar = QRectF(x0, row_top + 4, max(1.0, x1 - x0), _RULER_ROW_PX - 8)
+                        painter.fillRect(bar, color)
+                        self._paint_transcript_words(painter, bar, segment.text)
                 elif track.end_ms is not None:
                     x0, x1 = self.ms_to_x(track.start_ms), self.ms_to_x(track.end_ms)
-                    painter.fillRect(QRectF(x0, row_top + 4, max(1.0, x1 - x0), _RULER_ROW_PX - 8), color)
+                    bar = QRectF(x0, row_top + 4, max(1.0, x1 - x0), _RULER_ROW_PX - 8)
+                    painter.fillRect(bar, color)
+                    if kind == "audio":
+                        self._paint_waveform(painter, bar, track)
+                    elif track.thumbnail is not None and bar.width() >= _PREVIEW_MIN_WIDTH_PX:
+                        target = fit_rect(QSizeF(track.thumbnail.size()), bar.size())
+                        target.moveCenter(bar.center())
+                        painter.drawImage(target, track.thumbnail)
                 else:
                     x0 = self.ms_to_x(track.start_ms)
                     painter.setPen(color)
@@ -344,6 +470,41 @@ class _TimelineRuler(QWidget):
             x = self.ms_to_x(self._query_ms)
             painter.setPen(Qt.GlobalColor.yellow)
             painter.drawLine(int(x), 0, int(x), self.height())
+        # Box-zoom selection overlay -- live while dragging, never kept
+        # after release (the user's own words: "do not persist the
+        # selection").
+        if self._tool_mode == TOOL_BOX_ZOOM and self._dragging and self._box_current_x is not None and self._press_pos is not None:
+            x0, x1 = sorted((self._press_pos.x(), self._box_current_x))
+            painter.fillRect(QRectF(x0, 0, max(1.0, x1 - x0), self.height()), QColor(255, 255, 255, 40))
+            painter.setPen(QColor(255, 255, 255, 160))
+            painter.drawRect(QRectF(x0, 0, max(1.0, x1 - x0), self.height() - 1))
+
+    def _paint_waveform(self, painter: QPainter, bar: QRectF, track: Track) -> None:
+        if bar.width() < _PREVIEW_MIN_WIDTH_PX or track.entry.path is None:
+            return
+        if not track.waveform_computed:
+            buckets = max(1, int(bar.width() / _WAVEFORM_PX_PER_BUCKET))
+            track.waveform = _compute_waveform_peaks(track.entry.path, buckets)
+            track.waveform_computed = True
+        peaks = track.waveform
+        if not peaks:
+            return
+        mid_y = bar.center().y()
+        half_height = bar.height() / 2
+        bucket_width = bar.width() / len(peaks)
+        painter.setPen(self.palette().base().color())
+        for i, peak in enumerate(peaks):
+            x = bar.left() + i * bucket_width
+            h = max(1.0, peak * half_height)
+            painter.drawLine(int(x), int(mid_y - h), int(x), int(mid_y + h))
+
+    def _paint_transcript_words(self, painter: QPainter, bar: QRectF, text: str) -> None:
+        if bar.width() < _PREVIEW_MIN_WIDTH_PX:
+            return
+        metrics = QFontMetrics(painter.font())
+        elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, int(bar.width()) - 4)
+        painter.setPen(Qt.GlobalColor.white)
+        painter.drawText(bar, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), elided)
 
     # -- interaction: wheel-zoom (centered on the cursor) --------------
 
@@ -390,6 +551,13 @@ class _TimelineRuler(QWidget):
         if not self._dragging and abs(dx) < _DRAG_THRESHOLD_PX:
             return
         self._dragging = True
+        if self._tool_mode == TOOL_BOX_ZOOM:
+            # Just track the drag for painting the selection overlay;
+            # the view itself only changes on release (decision 1).
+            self._box_current_x = event.position().x()
+            self.update()
+            event.accept()
+            return
         span = self._press_view[1] - self._press_view[0]
         ms_per_px = span / self._usable_width()
         # Dragging right reveals earlier content (the usual
@@ -411,9 +579,24 @@ class _TimelineRuler(QWidget):
             self._query_ms = ms
             self.query_requested.emit(ms)
             self.update()
+        elif self._tool_mode == TOOL_BOX_ZOOM and self._box_current_x is not None:
+            ms0 = self.x_to_ms(self._press_pos.x())
+            ms1 = self.x_to_ms(self._box_current_x)
+            start_ms, end_ms = (ms0, ms1) if ms0 < ms1 else (ms1, ms0)
+            if end_ms - start_ms < _MIN_VIEW_SPAN_MS:
+                # A degenerate (near-zero-width) selection still zooms,
+                # centered on itself, rather than silently doing
+                # nothing -- the user did ask to zoom to it.
+                center = (start_ms + end_ms) // 2
+                start_ms, end_ms = center - _MIN_VIEW_SPAN_MS // 2, center + _MIN_VIEW_SPAN_MS // 2
+            self._view_start_ms, self._view_end_ms = start_ms, end_ms
+            self._auto_fit = False
+            self.view_changed.emit()
         self._press_pos = None
         self._press_view = None
         self._dragging = False
+        self._box_current_x = None
+        self.update()
         event.accept()
 
 
@@ -439,22 +622,55 @@ class VideoTimelineWidget(QWidget):
         refresh_button.clicked.connect(self.refresh)
         fit_button = QPushButton("Fit All")
         fit_button.clicked.connect(self._on_fit_clicked)
+
+        # Two mutually-exclusive tool-mode buttons (manual radio, not
+        # QButtonGroup -- two buttons don't need the machinery). A
+        # plain click always queries in either mode; only what a real
+        # drag means changes (pan the view vs. draw a zoom-to
+        # selection box that's never kept after release).
+        self._pan_button = QPushButton("Pan")
+        self._pan_button.setCheckable(True)
+        self._pan_button.setChecked(True)
+        self._pan_button.clicked.connect(lambda: self._on_tool_mode_clicked(TOOL_PAN))
+        self._box_zoom_button = QPushButton("Box Zoom")
+        self._box_zoom_button.setCheckable(True)
+        self._box_zoom_button.clicked.connect(lambda: self._on_tool_mode_clicked(TOOL_BOX_ZOOM))
+
         toolbar = QHBoxLayout()
         toolbar.addWidget(refresh_button)
         toolbar.addWidget(fit_button)
+        toolbar.addWidget(self._pan_button)
+        toolbar.addWidget(self._box_zoom_button)
         toolbar.addStretch()
 
         self._ruler = _TimelineRuler()
         self._ruler.query_requested.connect(self._on_query)
 
+        # Always-present, not a tooltip-only explanation: the "~"
+        # marker (see effective_start_ms's own docstring) only ever
+        # means "this track's start is a file-mtime guess, not a
+        # measurement" -- easy to forget/never discover if its only
+        # explanation lives in a lone symbol with nothing nearby
+        # spelling it out.
+        self._legend = QLabel("~ marks an approximate start time (no exact recorder timestamp available).")
+        self._legend.setWordWrap(True)
+        self._legend.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+
         self._readout = QLabel("Click the timeline to see what's active at a point in time.")
         self._readout.setWordWrap(True)
-        self._readout.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        self._readout.setTextFormat(Qt.TextFormat.RichText)
+        # LinksAccessibleByMouse, not NoTextInteraction: makes a link
+        # clickable without making the surrounding plain text
+        # selectable, keeping CLAUDE.md's "labels aren't selectable"
+        # rule for everything here except the link itself.
+        self._readout.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
+        self._readout.linkActivated.connect(self._on_readout_link)
 
         layout = QVBoxLayout(self)
         layout.addWidget(self._banner)
         layout.addLayout(toolbar)
         layout.addWidget(self._ruler, 1)
+        layout.addWidget(self._legend)
         layout.addWidget(self._readout)
 
         # Capture resources, not self -- same defensive posture as
@@ -513,17 +729,62 @@ class VideoTimelineWidget(QWidget):
     def _build_file_track(self, entry, key: tuple) -> Track:
         start_ms, is_exact = effective_start_ms(entry)
         track = Track(kind=entry.kind, entry=entry, start_ms=start_ms, is_exact=is_exact)
-        # No QVideoSink, no QAudioOutput: this widget never plays
-        # anything, only learns each file's duration (to size its bar)
-        # from `durationChanged` -- lighter weight, and the right
-        # choice now that many of these can be alive at once (one per
-        # recording, not at most three).
+        # No QAudioOutput anywhere: this widget never plays audible
+        # sound, and -- as of this pass -- no QVideoSink either, so
+        # Track.thumbnail is never actually populated in production
+        # (see _on_thumbnail_frame's own docstring for why that
+        # coordination logic still exists, unreachable, rather than
+        # being deleted). Only durationChanged is wired up.
         player = QMediaPlayer(self)
         player.durationChanged.connect(lambda duration_ms, k=key, tr=track: self._on_duration_known(k, tr, duration_ms))
         player.errorOccurred.connect(lambda error, message, name=entry.name: self._on_player_error(name, error, message))
         player.setSource(QUrl.fromLocalFile(str(entry.path)))
         self._duration_players[key] = player
         return track
+
+    def _on_thumbnail_frame(self, key: tuple, track: Track, frame, sink, player) -> None:
+        """Not currently connected to anything live (TODO 73bf5ee) --
+        confirmed directly, twice, that actually calling `.play()` on
+        a real recording purely to capture one frame is not safe in
+        this environment: a small (~2 MB, several-minute) real screen
+        recording delivered zero frames to a `QVideoSink` after 6+
+        real seconds of buffered, genuinely-advancing playback (not
+        hung -- `position()` kept climbing, `mediaStatus()` stayed
+        healthy, nothing ever reached the sink), and a larger
+        (~140 MB) real screen recording **segfaulted the whole
+        process** under the identical setup -- not a Python exception
+        anything here could catch, a hard native crash, confirmably
+        worse than the already-documented `QMediaPlayer` close-hang
+        this widget otherwise guards against (`QT_MEDIA_BACKEND=
+        darwin`). Neither the default nor the `darwin` backend, and
+        neither a `play()`-then-pause nor a `pause()`-then-`seek(0)`
+        approach, avoided it in quick testing. This coordination logic
+        (populate `track.thumbnail` from a real frame once, then
+        safely disconnect/pause without touching an already-torn-down
+        player -- see the two "already torn down" checks below) is
+        kept, tested against a synthetic frame, and ready to wire back
+        up once there's a safe way to actually obtain one -- e.g. a
+        separate-process `ffmpeg`/`ffprobe` snapshot, the same
+        "managed external subprocess" direction already parked in
+        `PARKINGLOT.md` for a different reason -- rather than calling
+        `.play()` on a real `QMediaPlayer` in-process again."""
+        if track.thumbnail is not None:
+            return
+        image = frame.toImage()
+        if image.isNull():
+            return
+        track.thumbnail = image.scaledToHeight(_RULER_ROW_PX, Qt.TransformationMode.SmoothTransformation)
+        self._ruler.update()
+        if key not in self._duration_players:
+            # Already popped (and stopped/deleteLater'd) by
+            # _on_duration_known, possibly just before this frame
+            # arrived -- player/sink may already be gone; the
+            # thumbnail itself is still good (it came from this
+            # signal's own argument, not from touching the player), so
+            # only skip the parts that would touch a maybe-dead object.
+            return
+        sink.videoFrameChanged.disconnect()
+        player.pause()
 
     def _on_duration_known(self, key: tuple, track: Track, duration_ms: int) -> None:
         player = self._duration_players.pop(key, None)
@@ -563,6 +824,11 @@ class VideoTimelineWidget(QWidget):
     def _on_fit_clicked(self) -> None:
         self._ruler.fit_to_data()
 
+    def _on_tool_mode_clicked(self, mode: str) -> None:
+        self._pan_button.setChecked(mode == TOOL_PAN)
+        self._box_zoom_button.setChecked(mode == TOOL_BOX_ZOOM)
+        self._ruler.set_tool_mode(mode)
+
     def _on_query(self, ms: int) -> None:
         self._query_ms = ms
         self._ruler.set_query(ms)
@@ -580,14 +846,39 @@ class VideoTimelineWidget(QWidget):
                 if kind == "transcript":
                     segment = segment_covering(track.segments, ms)
                     if segment is not None:
-                        text = f'"{segment.text}"'
+                        text = f'"{html.escape(segment.text)}"'
                         break
                 elif track.end_ms is not None and track.start_ms <= ms <= track.end_ms:
-                    text = f"{track.entry.name} ({_format_duration(track.end_ms - track.start_ms)})"
+                    duration = _format_duration(track.end_ms - track.start_ms)
+                    approx = ", approximate start" if not track.is_exact else ""
+                    name = html.escape(track.entry.name)
+                    if track.entry.path is not None:
+                        href = QUrl.fromLocalFile(str(track.entry.path)).toString()
+                        name = f'<a href="{html.escape(href)}">{name}</a>'
+                    text = f"{name} ({duration}{approx})"
                     break
-            parts.append(f"{TRACK_LABELS[kind]}: {text}")
-        when = format_time_iso(ms)[:19].replace("T", " ")
+            parts.append(f"{html.escape(TRACK_LABELS[kind])}: {text}")
+        when = html.escape(format_time_iso(ms)[:19].replace("T", " "))
         self._readout.setText(f"At {when} — " + "   ".join(parts))
+
+    def _on_readout_link(self, href: str) -> None:
+        """Opens a clicked file-kind recording in a preview widget
+        (decision 4): `current_context.get_centered_widget_opener()`
+        already exists for exactly this ("places widget_id centered in
+        the view, path passed through to the new instance's own
+        set_file") -- no new DeskWindow/current_context hook needed.
+        `video_player` plays screen/camera video *and* audio-only
+        files fine (its own set_file has no kind restriction; only its
+        Open file-picker's own filter is video-only). A silent no-op
+        with no opener registered (e.g. headless) -- same posture the
+        Scratch widget's own "Send to agent" button already uses."""
+        path_str = QUrl(href).toLocalFile()
+        if not path_str:
+            return
+        opener = current_context.get_centered_widget_opener()
+        if opener is None:
+            return
+        opener("video_player", Path(path_str))
 
     # -- widget-local storage: persist the view window, not any pick
     # (there isn't one anymore) -- restored after this widget's own

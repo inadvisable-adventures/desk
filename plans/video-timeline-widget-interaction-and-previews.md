@@ -1,4 +1,20 @@
-# Video timeline widget: tool modes, moving ticks, file links, bar previews (TODO `73bf5ee`)
+# Video timeline widget: tool modes, moving ticks, file links, bar previews (TODO `73bf5ee`) -- COMPLETED (video thumbnails not shipped, see Status)
+
+## Status
+
+Shipped: mouse tool modes (Pan / Box Zoom), moving "nice-interval" ruler
+ticks, clickable file-name links in the readout, the audio waveform
+preview, and transcript truncated-words preview. **Not shipped: the
+video first/last-frame thumbnail (decision 5b).** Confirmed directly,
+twice, that calling `.play()` on a real `QMediaPlayer` purely to grab
+one `QVideoSink` frame is not safe in this environment -- a real
+recording either delivered zero frames after several genuinely
+-progressing seconds, or segfaulted the whole process outright (see
+`LEARNINGS.md`'s own entry on this). The coordination logic
+(`VideoTimelineWidget._on_thumbnail_frame`) is implemented and tested
+against a synthetic frame, but never wired to a real player; see the
+matching `PARKINGLOT.md` item for the leading next-step idea
+(a separate-process snapshot).
 
 ## Summary
 

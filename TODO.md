@@ -6,7 +6,7 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
-73bf5ee. Video timeline widget: mouse tool modes, moving ruler ticks, clickable file
+73bf5ee. COMPLETED: Video timeline widget: mouse tool modes, moving ruler ticks, clickable file
    links, and static bar previews (requested directly by the user after TODO
    `ffe443b`). Five additions to `desk_widgets/video_timeline/`:
    1. Two mouse tool modes: Pan/Zoom (today's drag-pans/wheel-zooms default) and
@@ -27,7 +27,61 @@ reordered or its description edited.
    implementing (real design/risk, not a small patch) -- see
    plans/video-timeline-widget-interaction-and-previews.md.
 
-   [planned: video-timeline-widget-interaction-and-previews.md]
+   [planned: video-timeline-widget-interaction-and-previews.md (COMPLETED)]
+
+   COMPLETED 2026-11-23: four of the five shipped; the video-thumbnail one
+   (5b) did not, for a real safety reason -- see below. `desk_widgets/
+   video_timeline/widget.py`: two toolbar buttons (`Pan`/`Box Zoom`,
+   `_TimelineRuler.set_tool_mode`) change what a drag means (pan the view vs.
+   draw a never-persisted selection rectangle that zooms to itself on
+   release); a plain click always queries in either mode, unchanged.
+   `_nice_tick_interval_ms` replaces the old fixed-fraction ticks with a
+   ladder of round human intervals, so gridlines now sit at fixed moments in
+   time and visibly move with pan/zoom instead of only their labels
+   updating. The point-query readout is now rich text: a matched file-kind
+   recording's name is a clickable link (`current_context
+   .get_centered_widget_opener()` -- already existed for exactly this, no
+   new hook needed) that opens it in a `video_player` instance; an
+   approximate (`~`) track's entry says so in words, and an always-present
+   legend line explains the `~` marker directly rather than leaving it a
+   bare symbol. Audio bars show a real low-res waveform (`wave`/`struct`,
+   cached on the `Track`, computed only once a bar clears a legibility
+   width floor); transcript segment bars show truncated words
+   (`QFontMetrics.elidedText`) under the same floor.
+   **Video first/last-frame thumbnails (5b) were not shipped**: confirmed
+   directly, twice, that calling `.play()` on a real `QMediaPlayer` purely
+   to grab one `QVideoSink` frame is not safe in this environment -- a real
+   recording either delivered zero frames after several genuinely
+   -progressing seconds of playback, or segfaulted the whole process
+   outright. The capture/cache/paint coordination logic
+   (`_on_thumbnail_frame`, `Track.thumbnail`) is implemented and tested
+   against a synthetic frame but never wired to a real player; `PARKINGLOT.md`
+   has the finding and the leading next-step idea (a separate-process
+   snapshot). Also found and fixed along the way (both in `LEARNINGS.md`):
+   a quoted (forward-reference-style) dataclass field annotation containing
+   anything but a bare dotted name crashes `@dataclass` itself when the
+   class's own module isn't registered in `sys.modules` -- exactly how this
+   project's own widget loader works, so this would have broken the widget
+   in the real app, not just a test; caught before shipping by testing
+   against that exact load path.
+   Tests: `verify_video_timeline_widget.py` grew from 38 to 71 checks
+   (nice-interval math, tool-mode switching and box-zoom geometry, the
+   readout's link href and the opener being called with the right
+   widget_id/path with and without one registered, the waveform cache
+   populating once and being reused, transcript elision not raising at
+   either width, and the thumbnail coordination logic's two "already torn
+   down" safety paths via a synthetic frame). Full `tests/verify/` suite
+   (258 scripts) re-run clean. Headless-verified and placed live against
+   this project's own real, growing recordings: confirmed the toolbar
+   modes, moving real-time-labeled ticks, the `~` legend, and a real
+   waveform rendered from a real WAV file, all correct; did not confirm
+   wheel-zoom/drag-pan/box-zoom/query-click *interaction* live (no
+   synthetic input available to this agent, same gap noted in `9493c8d`).
+   One live-only finding: constructing this widget against this project's
+   own (by now large) accumulated `.desk_temp/recordings/` was slow enough
+   once to trip `GuiBridge`'s 5s timeout on a *different*, unrelated MCP
+   call made shortly after -- not a hang (it resolved on its own within
+   ~20s), not investigated further.
 
 ffe443b. COMPLETED: Revise the video timeline widget (`desk_widgets/video_timeline/`, built for
    TODO `9493c8d`) per the user's own updated spec, given live via a recorded voice

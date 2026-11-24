@@ -8,10 +8,12 @@ same way verify_recordings_widget.py accepts not exercising real
 playback."""
 import importlib.util
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import wave
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -20,13 +22,13 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 import desk.shell.window  # noqa: E402,F401  (must precede QApplication)
 
-from PyQt6.QtCore import QPoint, QPointF, Qt  # noqa: E402
-from PyQt6.QtGui import QWheelEvent  # noqa: E402
+from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QUrl  # noqa: E402
+from PyQt6.QtGui import QImage, QPainter, QPixmap, QWheelEvent  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication(sys.argv)
 
-from desk import transcript_pool  # noqa: E402
+from desk import recording_catalog, transcript_pool  # noqa: E402
 from desk.recorder_service import RecorderService  # noqa: E402
 from desk.shell import current_context  # noqa: E402
 
@@ -277,6 +279,204 @@ with tempfile.TemporaryDirectory() as tmp:
     w.refresh()
     check("a deleted recording's track is gone", not any(t.entry.name == screen2.name for t in w._tracks["screen"]))
     check("...and its cache entry is gone too", not any(k[1] == screen2.name for k in w._cache))
+
+    # -- TODO 73bf5ee: nice tick intervals move with pan/zoom --------------
+    check("a short view picks a short interval", module._nice_tick_interval_ms(90_000) in module._TICK_INTERVALS_MS)
+    check(
+        "the chosen interval keeps the tick count within the target",
+        90_000 / module._nice_tick_interval_ms(90_000) <= module._TICK_TARGET_MAX_COUNT,
+    )
+    check(
+        "a longer view picks a longer (or equal) interval than a shorter one",
+        module._nice_tick_interval_ms(3 * 86_400_000) >= module._nice_tick_interval_ms(90_000),
+    )
+    check(
+        "an extremely long view falls back to the ladder's longest interval",
+        module._nice_tick_interval_ms(10_000 * 86_400_000) == module._TICK_INTERVALS_MS[-1],
+    )
+
+    # -- TODO 73bf5ee: tool modes (Pan vs. Box Zoom) ------------------------
+    check("Pan is the default tool mode", w._ruler._tool_mode == module.TOOL_PAN)
+    w._on_fit_clicked()
+    pan_view = w._ruler.view()
+    w._on_tool_mode_clicked(module.TOOL_BOX_ZOOM)
+    check("switching tool mode updates the ruler", w._ruler._tool_mode == module.TOOL_BOX_ZOOM)
+    check("switching tool mode updates the toolbar buttons", w._box_zoom_button.isChecked() and not w._pan_button.isChecked())
+
+    # A plain click (no drag) still queries, in Box Zoom mode exactly
+    # like Pan mode -- only a real drag's meaning differs.
+    w._query_ms = None
+    query_x = w._ruler.ms_to_x((pan_view[0] + pan_view[1]) // 2)
+    _release(w._ruler, query_x)
+    check("a plain click still queries in Box Zoom mode", w._query_ms is not None)
+    check("a plain click doesn't change the view in Box Zoom mode", w._ruler.view() == pan_view)
+
+    # A real drag draws (and never persists) a selection, then zooms to
+    # it on release.
+    box_x0 = w._ruler.ms_to_x(pan_view[0] + (pan_view[1] - pan_view[0]) // 4)
+    box_x1 = w._ruler.ms_to_x(pan_view[0] + 3 * (pan_view[1] - pan_view[0]) // 4)
+    expected_start, expected_end = sorted((w._ruler.x_to_ms(box_x0), w._ruler.x_to_ms(box_x1)))
+
+    class _FakePressAt:
+        def __init__(self, x):
+            self._x = x
+
+        def button(self):
+            return Qt.MouseButton.LeftButton
+
+        def position(self):
+            return QPointF(self._x, 10)
+
+        def accept(self):
+            pass
+
+    w._ruler.mousePressEvent(_FakePressAt(box_x0))
+    w._ruler.mouseMoveEvent(_FakeMove(box_x1))
+    check("a box-zoom drag draws a selection (not yet applied)", w._ruler._box_current_x == box_x1)
+    check("the view hasn't changed yet, mid-drag", w._ruler.view() == pan_view)
+
+    class _FakeReleaseAt:
+        def __init__(self, x):
+            self._x = x
+
+        def button(self):
+            return Qt.MouseButton.LeftButton
+
+        def position(self):
+            return QPointF(self._x, 10)
+
+        def accept(self):
+            pass
+
+    w._ruler.mouseReleaseEvent(_FakeReleaseAt(box_x1))
+    check("releasing a box-zoom drag sets the view to the selection", abs(w._ruler.view()[0] - expected_start) <= 1 and abs(w._ruler.view()[1] - expected_end) <= 1)
+    check("the selection box itself isn't kept after release", w._ruler._box_current_x is None)
+    check("box-zoom also turns off auto-fit", w._ruler._auto_fit is False)
+
+    w._on_tool_mode_clicked(module.TOOL_PAN)  # restore for anything after this
+
+    # -- TODO 73bf5ee: the "~" marker is explained in the UI, not just a symbol --
+    check("the always-present legend explains the ~ marker", "approximate" in w._legend.text().lower())
+    w._on_fit_clicked()
+
+    # -- TODO 73bf5ee: clickable file links in the readout ------------------
+    w._on_fit_clicked()
+    w._query_ms = None
+    screen_query_x = w._ruler.ms_to_x(screen1_track.start_ms + 100)
+    _release(w._ruler, screen_query_x)
+    readout_html = w._readout.text()
+    check("a matched file-kind recording renders as a link", f'<a href="file://{screen1}"' in readout_html or "<a href=" in readout_html)
+    check("the link's own text is the file name", f">{screen1.name}<" in readout_html)
+
+    opened = []
+    current_context.set_centered_widget_opener(lambda widget_id, path=None, **kw: opened.append((widget_id, path)))
+    try:
+        href = QUrl.fromLocalFile(str(screen1)).toString()
+        w._on_readout_link(href)
+        check("clicking the link opens video_player with the right path", opened == [("video_player", screen1)])
+    finally:
+        current_context.set_centered_widget_opener(None)
+    opened.clear()
+    w._on_readout_link(QUrl.fromLocalFile(str(screen1)).toString())
+    check("no opener registered is a silent no-op, not an error", opened == [])
+
+    # Camera's track is mtime-approximate (no sidecar) -- its readout
+    # entry should say so.
+    w._query_ms = None
+    camera_query_x = w._ruler.ms_to_x(camera1_track.start_ms + 100)
+    _release(w._ruler, camera_query_x)
+    check("an approximate track's readout says so", "approximate start" in w._readout.text())
+
+    # -- TODO 73bf5ee: static bar previews, by type -------------------------
+    # Audio waveform: a real small WAV with known silence/tone content.
+    audio_path = recordings_dir / "audio-20261120-100000.wav"
+    with wave.open(str(audio_path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16_000)
+        handle.writeframes(struct.pack("<8000h", *([16000, -16000] * 4000)))
+    peaks = module._compute_waveform_peaks(audio_path, bucket_count=50)
+    check("a real WAV produces waveform peaks", peaks is not None and len(peaks) > 0)
+    check("peaks are normalized to 0..1", peaks is not None and all(0.0 <= p <= 1.0 for p in peaks))
+    check("a non-existent file's waveform is None, not an exception", module._compute_waveform_peaks(recordings_dir / "nope.wav", 10) is None)
+    bogus = recordings_dir / "bogus.wav"
+    bogus.write_bytes(b"not actually a wav file")
+    check("a malformed WAV's waveform is None, not an exception", module._compute_waveform_peaks(bogus, 10) is None)
+
+    # Waveform painting caches its result on the Track, not recomputed
+    # every paint.
+    pix = QPixmap(400, module._RULER_ROW_PX)
+    painter = QPainter(pix)
+    audio_track = module.Track(kind="audio", entry=recording_catalog.Entry("audio", audio_path.name, 0, audio_path, None), start_ms=0, is_exact=True, end_ms=1000)
+    wide_bar = QRectF(0, 0, 400, module._RULER_ROW_PX)
+    w._ruler._paint_waveform(painter, wide_bar, audio_track)
+    check("painting a wide-enough audio bar computes the waveform", audio_track.waveform_computed is True and audio_track.waveform)
+    cached_waveform = audio_track.waveform
+    w._ruler._paint_waveform(painter, wide_bar, audio_track)
+    check("a second paint reuses the cached waveform, not a new list", audio_track.waveform is cached_waveform)
+    narrow_track = module.Track(kind="audio", entry=audio_track.entry, start_ms=0, is_exact=True, end_ms=1000)
+    narrow_bar = QRectF(0, 0, 10, module._RULER_ROW_PX)
+    w._ruler._paint_waveform(painter, narrow_bar, narrow_track)
+    check("a too-narrow audio bar skips computing a waveform at all", narrow_track.waveform_computed is False)
+    painter.end()
+
+    # Transcript truncated words: no crash, width-gated.
+    pix2 = QPixmap(400, module._RULER_ROW_PX)
+    painter2 = QPainter(pix2)
+    w._ruler._paint_transcript_words(painter2, QRectF(0, 0, 300, module._RULER_ROW_PX), "a long sentence that should be elided to fit the available bar width")
+    w._ruler._paint_transcript_words(painter2, QRectF(0, 0, 10, module._RULER_ROW_PX), "too narrow for any text at all")
+    painter2.end()
+    check("painting transcript words at both a wide and a narrow bar doesn't raise", True)
+
+    # Video thumbnail capture: a synthetic frame (no real decoding
+    # needed -- just the capture/cleanup coordination logic).
+    class _FakeFrame:
+        def __init__(self, image):
+            self._image = image
+
+        def toImage(self):
+            return self._image
+
+    class _FakeSink:
+        def __init__(self):
+            self.disconnected = False
+
+        class _Signal:
+            def __init__(self, outer):
+                self._outer = outer
+
+            def disconnect(self):
+                self._outer.disconnected = True
+
+        @property
+        def videoFrameChanged(self):
+            return _FakeSink._Signal(self)
+
+    class _FakePlayer:
+        def __init__(self):
+            self.paused = False
+
+        def pause(self):
+            self.paused = True
+
+    thumb_track = module.Track(kind="screen", entry=screen1_track.entry, start_ms=0, is_exact=True)
+    fake_sink, fake_player = _FakeSink(), _FakePlayer()
+    still_tracked_key = ("screen", "still-tracked", None)
+    w._duration_players[still_tracked_key] = fake_player
+    real_image = QImage(4, 4, QImage.Format.Format_RGB32)
+    real_image.fill(0xFF0000)
+    w._on_thumbnail_frame(still_tracked_key, thumb_track, _FakeFrame(real_image), fake_sink, fake_player)
+    check("a captured frame sets the track's thumbnail", thumb_track.thumbnail is not None)
+    check("capturing a thumbnail pauses the still-tracked player", fake_player.paused is True)
+    check("capturing a thumbnail disconnects the sink", fake_sink.disconnected is True)
+    del w._duration_players[still_tracked_key]
+
+    already_gone_key = ("screen", "already-gone", None)
+    thumb_track2 = module.Track(kind="screen", entry=screen1_track.entry, start_ms=0, is_exact=True)
+    fake_sink2, fake_player2 = _FakeSink(), _FakePlayer()
+    w._on_thumbnail_frame(already_gone_key, thumb_track2, _FakeFrame(real_image), fake_sink2, fake_player2)
+    check("the thumbnail is still captured even if the player was already torn down", thumb_track2.thumbnail is not None)
+    check("an already-torn-down player is never touched", fake_player2.paused is False and fake_sink2.disconnected is False)
 
     w.close()
     w2.close()

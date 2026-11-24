@@ -766,6 +766,39 @@ This file captures thoughts and TODO items that arise during work on other thing
   rather than a scoped task; likely worth deciding before sinking
   effort into fixing the terminal-hosting issues piecemeal.
 
+- **A safe way to grab a single still frame from a video file, for the
+  Video Timeline widget's bar thumbnails (TODO `73bf5ee`)**
+
+  The user asked for a first/last-frame thumbnail in each screen/
+  camera bar once it's wide enough to show one. Implemented the
+  capture/cache/paint coordination logic (`VideoTimelineWidget
+  ._on_thumbnail_frame`, tested against a synthetic frame), but never
+  wired it to anything live: confirmed directly, twice, that calling
+  `.play()` on a real `QMediaPlayer` purely to get one frame out of a
+  `QVideoSink` is not safe in this environment. A small (~2 MB,
+  several-minute) real screen recording delivered **zero** frames
+  after 6+ real seconds of genuinely-advancing, healthy playback
+  (`position()` climbing, `mediaStatus()` `BufferedMedia` -- not
+  hung, just never reaching the sink), and a larger (~140 MB) real
+  screen recording **segfaulted the whole process** under the
+  identical setup -- a hard native crash, not a Python exception
+  anything here could catch, confirmably worse than the already
+  -documented `QMediaPlayer` close-hang this same widget already
+  guards against elsewhere. Neither backend (`darwin` vs. default)
+  nor a `play()`-then-pause vs. `pause()`-then-`seek(0)` approach
+  avoided it in quick testing. Shipped without the feature rather than
+  with a confirmed crash path; the dead-but-tested coordination logic
+  is ready to wire back up once there's an actual safe frame source.
+
+  Leading candidate, not yet tried: a separate-process snapshot (
+  `ffmpeg -i <path> -frames:v 1 ...` or similar), the same "managed
+  external subprocess" direction already parked elsewhere in this file
+  (the non-Desk-service-dependency item) for a different reason --
+  isolating a native-library crash in its own process rather than
+  risking the one hosting the whole GUI. Worth designing together with
+  that item rather than as a one-off special case just for this
+  widget.
+
 - **PDF viewer**
 
   A widget for viewing PDF files.
