@@ -1,4 +1,20 @@
-# Video timeline widget: named sessions (TODO `9a5c105`)
+# Video timeline widget: named sessions (TODO `9a5c105`) -- COMPLETED, but see Status
+
+## Status
+
+Implemented and headless-verified (95 checks in `verify_video_timeline_widget.py`
+plus 11 in `verify_video_sessions.py`), full `tests/verify/` suite re-run
+clean. **Live verification did not complete**: placing a fresh instance
+against this project's own real, by-now-large recordings directory
+(67 files, ~2.7 GB accumulated over this session's own testing) left
+Desk's GUI thread unresponsive to every MCP call for several minutes
+with no crash and no new log activity -- not confirmed fixed or even
+fully diagnosed before this plan was written up. Leading hypothesis,
+not yet confirmed: `_build_file_track` spins up one `QMediaPlayer` per
+file-kind recording with no limit or batching, which was fine at the
+handful-of-files scale every test fixture and earlier live check used,
+but may not hold up against dozens of real files, several of them
+very large. See `PARKINGLOT.md`'s matching item.
 
 ## Summary
 

@@ -6,7 +6,7 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
-9a5c105. Video timeline widget: introduce "sessions" -- named, user-designated time
+9a5c105. COMPLETED: Video timeline widget: introduce "sessions" -- named, user-designated time
    ranges over the recording timeline, shared project-level data (not tied to one
    widget instance), with tools in the widget to create/update/rename/delete a
    session's extent, and a picker to switch between showing every recording
@@ -15,7 +15,51 @@ reordered or its description edited.
    Prioritized to the top. Needs a plan before implementing -- see
    plans/video-timeline-widget-sessions.md.
 
-   [planned: video-timeline-widget-sessions.md]
+   [planned: video-timeline-widget-sessions.md (COMPLETED)]
+
+   COMPLETED 2026-11-23: new `src/desk/video_sessions.py` (`Session`,
+   `load_sessions`/`save_sessions` against one shared, atomically-written JSON
+   file, `.desk_temp/video-timeline-sessions.json` -- the same directory
+   `recordings/`/`transcript-pool/` already live in). `desk_widgets/
+   video_timeline/widget.py`: a session picker (`PaintedComboBox`) plus New
+   Session/Update Bounds/Rename/Delete buttons; creating or updating a
+   session's extent captures the widget's own *current view* (box-zoom to the
+   desired range first) rather than needing a third drag gesture; picking a
+   real session filters every row's tracks to just the ones overlapping its
+   `[start_ms, end_ms]` (a still-"measuring…" track counts by its own
+   `start_ms` alone) and zooms the view to it exactly; picking "(All
+   recordings)" clears the filter and re-fits, same as the existing "Fit All"
+   button. Delete confirms through the existing popup-opener service
+   (`current_context.get_popup_opener()`, the same pattern `widgets/
+   state_manager/widget.py`'s own `_confirm` helper already uses), not a bare
+   `QMessageBox`. Widget-local storage now also persists which session (if
+   any) was active, alongside the view window TODO `ffe443b` already
+   persisted. A session deleted from under one instance by another falls back
+   to "(All recordings)" cleanly on that instance's next refresh.
+   Tests: `verify_video_sessions.py` (11, new, the module alone). `
+   verify_video_timeline_widget.py` grew from 71 to 95 checks (the picker's
+   default state, create/update/rename/delete each round-tripping through
+   `load_sessions` on a fresh instance including the cancel path, the overlap
+   filter's "still-measuring counts by start_ms alone" rule, an
+   empty-overlap session's own banner message, the vanished-session
+   fallback, and widget-local storage round-tripping the active session
+   alongside the view). `verify_no_raw_qcombobox.py` re-run clean (the new
+   picker is a `PaintedComboBox`). Full `tests/verify/` suite (258 scripts)
+   re-run clean.
+   **Live verification did not complete.** Placing a fresh instance against
+   this project's own real recordings directory -- by this point 67 files,
+   ~2.7 GB, accumulated over this whole session's testing and actual
+   recorder use -- left every `mcp__desk__*` call unresponsive
+   (`GuiBridge: GUI thread did not respond in time`) for several minutes
+   straight, with no crash and no new `desk.log` activity; not force-quit or
+   further diagnosed. Not caused by this item's own code as far as
+   investigated (the session filter doesn't reduce how many duration-probing
+   players `refresh()` spins up -- it still builds a `Track` for every
+   scanned entry before filtering) -- most likely the same pre-existing,
+   no-cap-on-concurrent-`QMediaPlayer`s design `_build_file_track` has had
+   since TODO `ffe443b`, just never exercised at real-world scale until now.
+   Parked in `PARKINGLOT.md` for proper investigation rather than a reactive
+   guess under time pressure.
 
 73bf5ee. COMPLETED: Video timeline widget: mouse tool modes, moving ruler ticks, clickable file
    links, and static bar previews (requested directly by the user after TODO

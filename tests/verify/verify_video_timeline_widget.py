@@ -28,7 +28,9 @@ from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication(sys.argv)
 
-from desk import recording_catalog, transcript_pool  # noqa: E402
+import PyQt6.QtWidgets as qtw  # noqa: E402
+
+from desk import recording_catalog, transcript_pool, video_sessions  # noqa: E402
 from desk.recorder_service import RecorderService  # noqa: E402
 from desk.shell import current_context  # noqa: E402
 
@@ -480,6 +482,109 @@ with tempfile.TemporaryDirectory() as tmp:
 
     w.close()
     w2.close()
+
+# -- TODO 9a5c105: sessions -------------------------------------------------
+with tempfile.TemporaryDirectory() as tmp_sessions:
+    desk_dir3 = Path(tmp_sessions)
+    service3 = RecorderService(launcher=lambda *a: None, app_locator=lambda: None)
+    service3.configure(lambda: desk_dir3, None)
+    current_context.set_recorder_service(service3)
+
+    recordings_dir3 = service3.recordings_dir()
+    now3 = time.time()
+    old_screen = recordings_dir3 / "screen-20261101-100000.mp4"
+    old_start = _touch_media(old_screen, offset_s=-7 * 86_400, with_sidecar=True)  # a week ago
+    recent_screen = recordings_dir3 / "screen-20261123-100000.mp4"
+    recent_start = _touch_media(recent_screen, offset_s=-60, with_sidecar=True)  # a minute ago
+
+    w3 = module.build()
+    check("the session picker starts with only (All recordings)", w3._session_picker.count() == 1)
+    check("no session is active by default", w3._active_session_id is None)
+    check("session-management buttons start disabled", not w3._update_bounds_button.isEnabled())
+
+    # -- creating a session captures the current view --
+    w3._ruler.set_view(old_start - 1_000, old_start + 2_000)
+    original_get_text = qtw.QInputDialog.getText
+    qtw.QInputDialog.getText = staticmethod(lambda *a, **k: ("Old Recording", True))
+    try:
+        w3._on_new_session_clicked()
+    finally:
+        qtw.QInputDialog.getText = original_get_text
+    check("a new session appears in the picker", w3._session_picker.count() == 2)
+    check("the new session is selected", w3._active_session_id is not None)
+    on_disk = video_sessions.load_sessions(desk_dir3)
+    check("the new session is persisted to disk", len(on_disk) == 1 and on_disk[0].name == "Old Recording")
+    check("session-management buttons are enabled once one is active", w3._update_bounds_button.isEnabled())
+
+    # -- the single-session view filters to overlapping tracks only --
+    check("only the old recording is shown while that session is active", len(w3._tracks["screen"]) == 1 and w3._tracks["screen"][0].entry.name == old_screen.name)
+
+    # -- an empty-overlap session says so, rather than looking just like "no recordings at all" --
+    empty_session = video_sessions.Session(id=video_sessions.new_session_id(), name="Empty", start_ms=old_start - 100_000, end_ms=old_start - 90_000)
+    video_sessions.save_sessions(desk_dir3, video_sessions.load_sessions(desk_dir3) + [empty_session])
+    w3._active_session_id = empty_session.id
+    w3.refresh()
+    check("a session with no overlapping recordings says so", "Empty" in w3._banner.text())
+
+    # -- update bounds re-captures the current view onto the active session --
+    w3._ruler.set_view(recent_start - 1_000, recent_start + 2_000)
+    w3._on_update_bounds_clicked()
+    updated_on_disk = {s.id: s for s in video_sessions.load_sessions(desk_dir3)}
+    check("updating bounds changes the active session's own extent", updated_on_disk[empty_session.id].start_ms == recent_start - 1_000)
+    check("the view now overlaps the recent recording", len(w3._tracks["screen"]) == 1 and w3._tracks["screen"][0].entry.name == recent_screen.name)
+
+    # -- rename --
+    qtw.QInputDialog.getText = staticmethod(lambda *a, **k: ("Renamed Session", True))
+    try:
+        w3._on_rename_session_clicked()
+    finally:
+        qtw.QInputDialog.getText = original_get_text
+    check("renaming updates the session's name on disk", any(s.name == "Renamed Session" for s in video_sessions.load_sessions(desk_dir3)))
+
+    # -- picking "(All recordings)" clears the filter and re-fits --
+    w3._session_picker.setCurrentIndex(0)
+    check("picking All clears the active session", w3._active_session_id is None)
+    check("picking All shows every recording again", len(w3._tracks["screen"]) == 2)
+
+    # -- delete: the popup-opener service gates it, not a bare QMessageBox --
+    w3._active_session_id = empty_session.id
+    w3.refresh()
+    current_context.set_popup_opener(None)
+    check("deleting with no popup service registered is a safe no-op", w3._confirm("t", "m") is False)
+    sessions_before_cancel = video_sessions.load_sessions(desk_dir3)
+    current_context.set_popup_opener(lambda title, message, buttons, default: "Cancel")
+    w3._on_delete_session_clicked()
+    check("cancelling the delete confirmation keeps the session", video_sessions.load_sessions(desk_dir3) == sessions_before_cancel)
+    current_context.set_popup_opener(lambda title, message, buttons, default: "Delete")
+    w3._on_delete_session_clicked()
+    check("confirming the delete removes the session from disk", not any(s.id == empty_session.id for s in video_sessions.load_sessions(desk_dir3)))
+    check("deleting the active session falls back to (All recordings)", w3._active_session_id is None)
+    current_context.set_popup_opener(None)
+
+    # -- a session that vanishes from under this instance (deleted by
+    # another) falls back cleanly on the next refresh, not an error --
+    remaining = video_sessions.load_sessions(desk_dir3)
+    w3._active_session_id = remaining[0].id
+    w3.refresh()
+    check("sanity: the session is active before it vanishes", w3._active_session_id == remaining[0].id)
+    video_sessions.save_sessions(desk_dir3, [])
+    w3.refresh()
+    check("a session deleted from under this instance falls back to (All recordings)", w3._active_session_id is None)
+    check("...and the picker reflects that too", w3._session_picker.currentData() is None)
+
+    # -- widget-local storage persists the active session alongside the view --
+    video_sessions.save_sessions(desk_dir3, [empty_session])
+    w3._active_session_id = empty_session.id
+    w3._ruler.set_view(empty_session.start_ms, empty_session.end_ms)
+    storage3 = w3.get_widget_local_storage()
+    check("storage includes the active session id", storage3.get("active_session_id") == empty_session.id)
+    w4 = module.build()
+    w4.set_widget_local_storage(storage3)
+    check("a fresh widget restores the active session", w4._active_session_id == empty_session.id)
+    check("...and the picker reflects it", w4._session_picker.currentData() == empty_session.id)
+
+    w3.close()
+    w4.close()
 
 # -- crash safety, carried over from 9493c8d's own live-found bug: a
 # recording whose duration never resolves (e.g. in-progress, no moov

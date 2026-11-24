@@ -40,12 +40,13 @@ from pathlib import Path  # noqa: E402
 from PyQt6.QtCore import QRectF, QSizeF, Qt, QTimer, QUrl, pyqtSignal  # noqa: E402
 from PyQt6.QtGui import QColor, QFontMetrics, QImage, QPainter  # noqa: E402
 from PyQt6.QtMultimedia import QMediaPlayer  # noqa: E402
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget  # noqa: E402
+from PyQt6.QtWidgets import QHBoxLayout, QInputDialog, QLabel, QPushButton, QVBoxLayout, QWidget  # noqa: E402
 
-from desk import recording_catalog, transcript_pool  # noqa: E402
+from desk import recording_catalog, transcript_pool, video_sessions  # noqa: E402
 from desk.geometry import fit_rect  # noqa: E402
 from desk.recorder_service import RecorderError, RecorderService  # noqa: E402
 from desk.shell import current_context  # noqa: E402
+from desk.shell.qt_controls import PaintedComboBox  # noqa: E402
 from desk.widget_logs import format_time_iso  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,10 @@ _PREVIEW_MIN_WIDTH_PX = 40
 # per the user's own wording; no need for more detail than the bar
 # itself can actually show.
 _WAVEFORM_PX_PER_BUCKET = 2
+# The session picker's own "no filter" sentinel row (TODO 9a5c105);
+# its userData is always None, matching _active_session_id's own
+# "None means no session active" convention.
+_ALL_SESSIONS_LABEL = "(All recordings)"
 
 
 def effective_start_ms(entry: "recording_catalog.Entry") -> tuple[int, bool]:
@@ -173,6 +178,24 @@ def segment_covering(segments: tuple, ms: int):
 
 def _entry_key(entry: "recording_catalog.Entry") -> tuple:
     return (entry.kind, entry.name, entry.session)
+
+
+def _track_overlaps_session(track: Track, session: "video_sessions.Session") -> bool:
+    """Whether `track` belongs in `session`'s single-session view
+    (TODO `9a5c105`). A still-"measuring…" track (no known `end_ms`
+    yet) counts by its own `start_ms` alone -- "it started during this
+    session" is the only thing knowable about it so far, the same
+    treatment `effective_start_ms`'s own exactness flag gives an
+    unresolved value rather than pretending more precision exists than
+    actually does."""
+    end = track.end_ms if track.end_ms is not None else track.start_ms
+    return track.start_ms <= session.end_ms and end >= session.start_ms
+
+
+def _session_label(session: "video_sessions.Session") -> str:
+    start = format_time_iso(session.start_ms)[:16].replace("T", " ")
+    end = format_time_iso(session.end_ms)[11:16]
+    return f"{session.name} ({start}–{end})"
 
 
 def _format_duration(ms: int) -> str:
@@ -613,6 +636,12 @@ class VideoTimelineWidget(QWidget):
         self._duration_players: dict[tuple, QMediaPlayer] = {}
         self._tracks: dict[str, list[Track]] = {kind: [] for kind in TRACK_KINDS}
         self._query_ms: int | None = None
+        # Sessions (TODO 9a5c105): shared, project-level data
+        # (desk.video_sessions), reloaded every refresh() so a session
+        # created in a different placed instance shows up here too.
+        # None means "(All recordings)" -- no filter, nothing selected.
+        self._sessions: list[video_sessions.Session] = []
+        self._active_session_id: str | None = None
 
         self._banner = QLabel()
         self._banner.setWordWrap(True)
@@ -643,6 +672,33 @@ class VideoTimelineWidget(QWidget):
         toolbar.addWidget(self._box_zoom_button)
         toolbar.addStretch()
 
+        # Sessions row: a picker (never a raw QComboBox, per
+        # python-widget-conventions.md) plus tools to manage the
+        # selected session's own extent. "New"/"Update Bounds" both
+        # capture the *current view* (box-zoom to the desired range
+        # first) rather than needing a third drag gesture.
+        session_label = QLabel("Session:")
+        session_label.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        self._session_picker = PaintedComboBox()
+        self._session_picker.currentIndexChanged.connect(self._on_session_picked)
+        new_session_button = QPushButton("New Session")
+        new_session_button.clicked.connect(self._on_new_session_clicked)
+        self._update_bounds_button = QPushButton("Update Bounds")
+        self._update_bounds_button.clicked.connect(self._on_update_bounds_clicked)
+        self._rename_session_button = QPushButton("Rename")
+        self._rename_session_button.clicked.connect(self._on_rename_session_clicked)
+        self._delete_session_button = QPushButton("Delete")
+        self._delete_session_button.clicked.connect(self._on_delete_session_clicked)
+        session_row = QHBoxLayout()
+        session_row.addWidget(session_label)
+        session_row.addWidget(self._session_picker)
+        session_row.addWidget(new_session_button)
+        session_row.addWidget(self._update_bounds_button)
+        session_row.addWidget(self._rename_session_button)
+        session_row.addWidget(self._delete_session_button)
+        session_row.addStretch()
+        self._update_session_buttons_enabled()
+
         self._ruler = _TimelineRuler()
         self._ruler.query_requested.connect(self._on_query)
 
@@ -669,6 +725,7 @@ class VideoTimelineWidget(QWidget):
         layout = QVBoxLayout(self)
         layout.addWidget(self._banner)
         layout.addLayout(toolbar)
+        layout.addLayout(session_row)
         layout.addWidget(self._ruler, 1)
         layout.addWidget(self._legend)
         layout.addWidget(self._readout)
@@ -702,6 +759,7 @@ class VideoTimelineWidget(QWidget):
             self._banner.setText("The recorder service is not available in this Desk.")
             return
         self._banner.setText("")
+        self._refresh_sessions()
         entries = recording_catalog.scan(self._service)
         seen_keys = set()
         tracks: dict[str, list[Track]] = {kind: [] for kind in TRACK_KINDS}
@@ -720,11 +778,21 @@ class VideoTimelineWidget(QWidget):
                 if player is not None:
                     player.stop()
                     player.deleteLater()
+        active_session = self._find_session(self._active_session_id)
+        if active_session is not None:
+            tracks = {kind: [t for t in lst if _track_overlaps_session(t, active_session)] for kind, lst in tracks.items()}
         self._tracks = tracks
         self._ruler.set_tracks(tracks)
         if not entries:
             self._banner.setText("No recordings yet — use the Recorder widget to make one.")
+        elif active_session is not None and not any(tracks.values()):
+            self._banner.setText(f'No recordings overlap session "{active_session.name}".')
         self._update_readout()
+
+    def _find_session(self, session_id: str | None) -> "video_sessions.Session | None":
+        if session_id is None:
+            return None
+        return next((s for s in self._sessions if s.id == session_id), None)
 
     def _build_file_track(self, entry, key: tuple) -> Track:
         start_ms, is_exact = effective_start_ms(entry)
@@ -819,6 +887,149 @@ class VideoTimelineWidget(QWidget):
         end_ms = max(s.end_ms for s in segments)
         return Track(kind="transcript", entry=entry, start_ms=start_ms, is_exact=True, end_ms=end_ms, segments=segments)
 
+    # -- sessions (TODO 9a5c105) ------------------------------------------
+
+    def _desk_dir(self) -> Path | None:
+        if self._service is None:
+            return None
+        try:
+            return self._service.desk_dir()
+        except RecorderError:
+            return None
+
+    def _refresh_sessions(self) -> None:
+        """Reloads the shared sessions file and re-syncs the picker --
+        called from every refresh() (not just at construction), so a
+        session created in a *different* placed instance shows up
+        here too. Signals are blocked while repopulating: without
+        that, re-selecting the still-active session's new row
+        position would re-fire _on_session_picked on every routine
+        10s refresh, silently snapping the view back to that session's
+        exact bounds and undoing any manual pan/zoom the user did
+        while looking at it."""
+        desk_dir = self._desk_dir()
+        self._sessions = video_sessions.load_sessions(desk_dir) if desk_dir is not None else []
+        self._session_picker.blockSignals(True)
+        self._session_picker.clear()
+        self._session_picker.addItem(_ALL_SESSIONS_LABEL, None)
+        restore_index = 0
+        for session in self._sessions:
+            self._session_picker.addItem(_session_label(session), session.id)
+            if session.id == self._active_session_id:
+                restore_index = self._session_picker.count() - 1
+        if self._active_session_id is not None and restore_index == 0:
+            # The previously active session vanished (deleted from
+            # under this instance by another one) -- fall back to "all
+            # recordings" cleanly rather than showing a stuck filter
+            # for a session that no longer exists.
+            self._active_session_id = None
+        self._session_picker.setCurrentIndex(restore_index)
+        self._session_picker.blockSignals(False)
+        self._update_session_buttons_enabled()
+
+    def _update_session_buttons_enabled(self) -> None:
+        has_session = self._active_session_id is not None
+        self._update_bounds_button.setEnabled(has_session)
+        self._rename_session_button.setEnabled(has_session)
+        self._delete_session_button.setEnabled(has_session)
+
+    def _on_session_picked(self, _index: int) -> None:
+        session_id = self._session_picker.currentData()
+        self._active_session_id = session_id
+        session = self._find_session(session_id)
+        if session is None:
+            self._ruler.fit_to_data()
+        else:
+            self._ruler.set_view(session.start_ms, session.end_ms)
+        self._update_session_buttons_enabled()
+        self.refresh()  # re-filters tracks immediately rather than waiting up to 10s
+
+    def _on_new_session_clicked(self) -> None:
+        desk_dir = self._desk_dir()
+        if desk_dir is None:
+            return
+        start, end = self._ruler.view()
+        if end <= start:
+            return
+        # parent=None: this widget's content is embedded in the
+        # zoomable canvas via a QGraphicsProxyWidget, and a dialog
+        # parented to it renders wrong -- see
+        # python-widget-conventions.md's "Popups from embedded
+        # widgets" (the same reasoning widgets/svg_editor/widget.py's
+        # own QInputDialog.getText(None, ...) call already follows).
+        name, ok = QInputDialog.getText(None, "New Session", "Session name:")
+        name = name.strip()
+        if not ok or not name:
+            return
+        session = video_sessions.Session(id=video_sessions.new_session_id(), name=name, start_ms=start, end_ms=end)
+        video_sessions.save_sessions(desk_dir, video_sessions.load_sessions(desk_dir) + [session])
+        self._active_session_id = session.id
+        self.refresh()
+
+    def _on_update_bounds_clicked(self) -> None:
+        desk_dir = self._desk_dir()
+        if desk_dir is None or self._active_session_id is None:
+            return
+        start, end = self._ruler.view()
+        if end <= start:
+            return
+        sessions = video_sessions.load_sessions(desk_dir)
+        updated = [
+            video_sessions.Session(id=s.id, name=s.name, start_ms=start, end_ms=end) if s.id == self._active_session_id else s
+            for s in sessions
+        ]
+        if updated == sessions:
+            return  # the active session vanished from under us; nothing to update
+        video_sessions.save_sessions(desk_dir, updated)
+        self.refresh()
+
+    def _on_rename_session_clicked(self) -> None:
+        desk_dir = self._desk_dir()
+        if desk_dir is None or self._active_session_id is None:
+            return
+        sessions = video_sessions.load_sessions(desk_dir)
+        current = next((s for s in sessions if s.id == self._active_session_id), None)
+        if current is None:
+            return
+        name, ok = QInputDialog.getText(None, "Rename Session", "Session name:", text=current.name)
+        name = name.strip()
+        if not ok or not name:
+            return
+        updated = [
+            video_sessions.Session(id=s.id, name=name, start_ms=s.start_ms, end_ms=s.end_ms) if s.id == current.id else s
+            for s in sessions
+        ]
+        video_sessions.save_sessions(desk_dir, updated)
+        self.refresh()
+
+    def _on_delete_session_clicked(self) -> None:
+        desk_dir = self._desk_dir()
+        if desk_dir is None or self._active_session_id is None:
+            return
+        sessions = video_sessions.load_sessions(desk_dir)
+        current = next((s for s in sessions if s.id == self._active_session_id), None)
+        if current is None:
+            return
+        if not self._confirm("Delete Session", f'Delete session "{current.name}"? This cannot be undone.'):
+            return
+        video_sessions.save_sessions(desk_dir, [s for s in sessions if s.id != current.id])
+        self._active_session_id = None
+        self._ruler.fit_to_data()
+        self.refresh()
+
+    def _confirm(self, title: str, message: str) -> bool:
+        """Desk-internal popups service, not a bare `QMessageBox`
+        parented to this widget -- same reasoning (and the same
+        pattern) `widgets/state_manager/widget.py`'s own `_confirm`
+        helper already uses: a real `QMessageBox` here doesn't account
+        for the Workspace Canvas's own zoom/pan transform. No opener
+        registered (e.g. headless) is treated as "don't delete", the
+        same safe default that helper's own doc comment states."""
+        opener = current_context.get_popup_opener()
+        if opener is None:
+            return False
+        return opener(title, message, ["Delete", "Cancel"], "Cancel") == "Delete"
+
     # -- view / query ----------------------------------------------------
 
     def _on_fit_clicked(self) -> None:
@@ -888,12 +1099,24 @@ class VideoTimelineWidget(QWidget):
         start, end = self._ruler.view()
         if end <= start:
             return {}
-        return {"view_start_ms": start, "view_end_ms": end}
+        data = {"view_start_ms": start, "view_end_ms": end}
+        if self._active_session_id is not None:
+            data["active_session_id"] = self._active_session_id
+        return data
 
     def set_widget_local_storage(self, data: dict) -> None:
         start, end = data.get("view_start_ms"), data.get("view_end_ms")
         if isinstance(start, int) and isinstance(end, int) and end > start:
             self._ruler.set_view(start, end)
+        session_id = data.get("active_session_id")
+        if isinstance(session_id, str):
+            # Not re-applied via _on_session_picked (which would also
+            # re-snap the view to the session's bounds) -- the
+            # restored view above already *is* that session's bounds,
+            # since that's exactly what was saved; refresh() alone
+            # re-filters the tracks and re-syncs the picker to match.
+            self._active_session_id = session_id
+            self.refresh()
 
 
 def build() -> QWidget:

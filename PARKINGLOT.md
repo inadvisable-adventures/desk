@@ -766,6 +766,50 @@ This file captures thoughts and TODO items that arise during work on other thing
   rather than a scoped task; likely worth deciding before sinking
   effort into fixing the terminal-hosting issues piecemeal.
 
+- **Video Timeline: placing an instance against a large, real
+  recordings directory may hang Desk's whole GUI thread (unconfirmed
+  root cause, found live while implementing TODO `9a5c105`)**
+
+  While live-verifying the sessions feature, placing a fresh Video
+  Timeline instance against this project's own `.desk_temp/recordings/`
+  -- by that point 67 real files, ~2.7 GB, accumulated over a single
+  long session's worth of testing and actual recorder use -- left
+  every `mcp__desk__*` call (`desk_reveal_widget`,
+  `desk_screenshot_widget`, `desk_list_widget_instances`) returning
+  `GuiBridge: GUI thread did not respond in time` for several minutes
+  straight, with **no crash and no new `desk.log` activity at all**
+  -- not confirmed as a permanent deadlock (no force-quit was tried)
+  but well past the kind of delay a slow-but-working construction
+  would produce (the same widget's earlier live checks, against a
+  handful of files, resolved within ~20s).
+
+  **Not root-caused** -- parking the finding rather than guessing at a
+  fix under time pressure. Leading, unconfirmed hypothesis:
+  `VideoTimelineWidget._build_file_track` spins up one `QMediaPlayer`
+  per file-kind recording with no limit, batching, or cap at all,
+  every `refresh()` for any entry not already in `self._cache` --
+  fine at the few-files scale every test fixture and the first two
+  live checks (TODO `ffe443b`/`73bf5ee`) used, but this is the first
+  time it ran against real, accumulated, at-scale data, and 60+
+  concurrent `QMediaPlayer`s opening real files (several large) is
+  exactly the kind of load this same widget's own `LEARNINGS.md`
+  entries already flag `QMediaPlayer` as fragile under (the close-hang
+  workaround, and the separate `.play()`-for-a-thumbnail segfault
+  found earlier in this same TODO's own work, just above). The
+  session filter added in `9a5c105` does **not** help here even when a
+  session is active -- `refresh()` still builds (and duration-probes)
+  a `Track` for *every* scanned entry before filtering the result, so
+  picking a narrow session doesn't reduce how many players get spun up.
+
+  Worth investigating properly before the next change to this widget,
+  not just patched reactively: confirm whether it's really the
+  duration-probing players (vs. something else -- the scan, the
+  waveform computation, a specific pathological file), then either cap
+  how many duration-probes run concurrently (a small queue/batch
+  instead of all-at-once), skip probing entries a cheap pre-filter
+  (`effective_start_ms` alone, no player needed) can already tell
+  won't overlap the active session, or both.
+
 - **A safe way to grab a single still frame from a video file, for the
   Video Timeline widget's bar thumbnails (TODO `73bf5ee`)**
 
