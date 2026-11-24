@@ -6,6 +6,17 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
+9a5c105. Video timeline widget: introduce "sessions" -- named, user-designated time
+   ranges over the recording timeline, shared project-level data (not tied to one
+   widget instance), with tools in the widget to create/update/rename/delete a
+   session's extent, and a picker to switch between showing every recording
+   (today's only mode) and showing just one session (only overlapping
+   recordings, zoomed to its exact bounds). Requested directly by the user.
+   Prioritized to the top. Needs a plan before implementing -- see
+   plans/video-timeline-widget-sessions.md.
+
+   [planned: video-timeline-widget-sessions.md]
+
 73bf5ee. COMPLETED: Video timeline widget: mouse tool modes, moving ruler ticks, clickable file
    links, and static bar previews (requested directly by the user after TODO
    `ffe443b`). Five additions to `desk_widgets/video_timeline/`:
