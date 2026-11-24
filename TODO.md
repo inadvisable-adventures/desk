@@ -11479,7 +11479,7 @@ d5744c8. COMPLETED: Code editor improvements: (a) syntax-highlighting colors fro
 
    COMPLETED 2026-10-15: `legible_on_dark` lexer remap, find box/Next/Previous/Cmd+F in `widgets/editor/widget.py`, `verify_editor_find.py`; headless-verified, visual check skipped.
 
-0593797. Replace the blocking `.gitignore` QMessageBox prompts (the `desk_widgets/` build-cache and
+0593797. COMPLETED: Replace the blocking `.gitignore` QMessageBox prompts (the `desk_widgets/` build-cache and
    `desk-installed-jobs/` rust-target ones) with a new kind of Desk notification, "Update
    .gitignore?", with buttons Yes, More info and the existing ✕ dismiss, so the user can follow up
    at their own pace. The banner may be larger than other notifications so it stays interactible.
@@ -13228,3 +13228,45 @@ a63e115. COMPLETED: notify an expert step 3/3: `claim_report_announcements` (ban
 ffd183b. COMPLETED: MCP tools `desk_list_hmsvcs` and `desk_call_hmsvc` so agents can call the current project's hmsvcs in the hosting Desk (one HTTP request to a running service by name; no host/port from the agent, redirects not followed, bodies capped, error statuses returned as results; does not start stopped services). `src/desk/hmsvc_call.py`, docs in `tempui-hmsvc.md`, tag `desk_call_hmsvc: agents call services #506728`. Verify 36 checks plus a manual run against a real FastAPI service. [planned: mcp-call-hmsvc.md]
 
 de16076. COMPLETED: moved the tempui changelog (`CURRENT_TAGS`, `_BREAKING_CHANGES`, `_NEW_FEATURES`) and the 20 long `_*_DOC` text constants out of `src/desk/temp_ui.py` into `src/desk/tempui_content/` (json changelog entries `{tag, monthstamp, description[, breaking]}` split into `2026-09|10|11.json`; one `.md` per doc, byte-identical), loaded and validated by `desk.tempui_content` when `desk.temp_ui` is imported; `SPLIT_DOC_CONTENT` is built from it. New changes add their own file via `scripts/new_tempui_changelog_entry.py`. `development-process.md` updated. Old and new dicts verified identical; loader verify 40 checks. Not moved: `DOC_TEMPLATE` (as asked) and the two build scripts. [planned: tempui-content-directory.md]
+
+9493c8d. Video timeline widget, read-only view: a widget that lays out a recording
+   session's desktop/window video, camera video, audio and transcript on a
+   shared timeline, aligned by when each was actually recorded, not simple
+   concatenation. Build directly on existing recording infrastructure: a
+   session's own `screen-*.mp4`/`camera-*.mp4` outputs and the shared
+   timecoded transcript pool (`desk_recorder_control`/`desk_recorder_status`,
+   `desk_read_transcript`; see `.desk_temp/recording-discussion.2026-11-19.md`'s
+   spike for what's already recorded and how sources are aligned by shared
+   start timestamp today). From the video-timeline-widget idea parked in
+   `PARKINGLOT.md` (dropped via a Scratch note). `kind: "python"` widget, so
+   follow `python-widget-conventions.md` (no raw `QComboBox`, etc.) and
+   `CLAUDE.md` (non-selectable labels). No DSL/compositing work here — that's
+   TODO `5e747da`/`aa42619`.
+
+   [planned: video-timeline-widget-readonly-view.md]
+
+5e747da. Design the video-compositing DSL that the video timeline widget's
+   editable mode (TODO `aa42619`) will write out: what it specifies (which
+   source is visible in which time range, inset position/scale/margin, which
+   audio track plays, cut points), its concrete shape (a new DSL, following
+   the "formalizing DSLs" direction parked in `PARKINGLOT.md`, vs. plain JSON
+   like the existing ad hoc `.desk_temp/composite-recording-config.json`, vs.
+   something else), and whether an edit should drive a compositor directly or
+   only ever emit the DSL for a separate render step. First check whether
+   anything already consumes a config shaped like
+   `composite-recording-config.json` — a repo-wide grep for
+   `camera_corner`/`composite-recording-config` as of 2026-11-23 found no
+   match in `src/`/`scripts/`, so it may be a one-off scratch artifact with no
+   real consumer, but confirm rather than assume before designing around it.
+   Write the design up in `design-docs/` before TODO `aa42619` is planned.
+   From the same parked idea as TODO `9493c8d`.
+
+aa42619. Video timeline widget, editable mode: on top of the read-only view
+   (TODO `9493c8d`), let pieces of the aligned video/audio be sliced and moved
+   on the timeline, writing out the compositing DSL designed in TODO
+   `5e747da` as the edit happens — the edit is the DSL program, not a
+   separate export step bolted on afterward. Design notes on timeline-control
+   feel: check `LEARNINGS.md`'s zoom-dependent native-control gotchas (a
+   native-style-painted control can visually desync from its own hit-region
+   once embedded in a zoomed `QGraphicsProxyWidget`) before building custom
+   slice/drag handles. Do after TODO `9493c8d` and TODO `5e747da`.
