@@ -774,12 +774,6 @@ This file captures thoughts and TODO items that arise during work on other thing
 
   A widget for pixel-art/raster image editing.
 
-- **Nonlinear soundtrack/video editor with associated tight-bound per-audio-track transcript**
-
-  An editor for audio/video, non-linear (not a simple single-timeline
-  cut tool), with a transcript kept tightly bound to its own audio
-  track.
-
 - **Hexsheet tools, and generalizing them to work for tables too**
 
   Widget(s) porting/supporting `hexsheet`'s own tools. Connects to

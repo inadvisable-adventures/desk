@@ -13229,7 +13229,7 @@ ffd183b. COMPLETED: MCP tools `desk_list_hmsvcs` and `desk_call_hmsvc` so agents
 
 de16076. COMPLETED: moved the tempui changelog (`CURRENT_TAGS`, `_BREAKING_CHANGES`, `_NEW_FEATURES`) and the 20 long `_*_DOC` text constants out of `src/desk/temp_ui.py` into `src/desk/tempui_content/` (json changelog entries `{tag, monthstamp, description[, breaking]}` split into `2026-09|10|11.json`; one `.md` per doc, byte-identical), loaded and validated by `desk.tempui_content` when `desk.temp_ui` is imported; `SPLIT_DOC_CONTENT` is built from it. New changes add their own file via `scripts/new_tempui_changelog_entry.py`. `development-process.md` updated. Old and new dicts verified identical; loader verify 40 checks. Not moved: `DOC_TEMPLATE` (as asked) and the two build scripts. [planned: tempui-content-directory.md]
 
-9493c8d. Video timeline widget, read-only view: a widget that lays out a recording
+9493c8d. COMPLETED: Video timeline widget, read-only view: a widget that lays out a recording
    session's desktop/window video, camera video, audio and transcript on a
    shared timeline, aligned by when each was actually recorded, not simple
    concatenation. Build directly on existing recording infrastructure: a
@@ -13243,7 +13243,33 @@ de16076. COMPLETED: moved the tempui changelog (`CURRENT_TAGS`, `_BREAKING_CHANG
    `CLAUDE.md` (non-selectable labels). No DSL/compositing work here — that's
    TODO `5e747da`/`aa42619`.
 
-   [planned: video-timeline-widget-readonly-view.md]
+   [planned: video-timeline-widget-readonly-view.md (COMPLETED)]
+
+   COMPLETED 2026-11-23: `desk_widgets/video_timeline/` (new project widget: four
+   `PaintedComboBox` pickers for Screen/Camera/Audio/Transcript, a custom-painted
+   multi-track `_TimelineRuler`, true-time alignment via `effective_start_ms`
+   (`<path>.frame0_ms` sidecar, falling back to file mtime with a visible "~" when
+   missing), a shared epoch-ms playhead driving `QMediaPlayer`/`_VideoSurface`
+   preview panes and transcript-segment highlighting). Extracted `src/desk/
+   recording_catalog.py` (`Entry`/`scan`) out of `desk_widgets/recordings/widget.py`'s
+   own private copy so the new widget doesn't hand-roll a third one; that widget now
+   imports it, behavior unchanged. Not agent-visible, so no tempui changelog entry.
+   Two `LEARNINGS.md` entries added (the `frame0_ms`-sidecar alignment approach was
+   already written up for TODO `d95a323`; new one: `QPlainTextEdit.setExtraSelections`
+   takes a `QTextEdit.ExtraSelection`, not a `QPlainTextEdit.ExtraSelection`, which
+   doesn't exist).
+   Tests: `verify_recording_catalog.py` (12, new), `verify_video_timeline_widget.py`
+   (31, new), `verify_recordings_widget.py` (27, re-run clean after the extraction),
+   `verify_no_raw_qcombobox.py`, `verify_project_python_widgets.py`,
+   `verify_project_python_widget_staleness.py` (all re-run clean). Headless-verified
+   only (no real decodable video; duration/alignment math driven directly, matching
+   `verify_recordings_widget.py`'s own accepted limitation) — not run against a real
+   DeskRecorder.app recording or a live Desk. Ran the full `tests/verify/` suite
+   (258 scripts): 3 unrelated pre-existing failures (`verify_shared_document_editor_base.py`,
+   `verify_speech_transcription.py` — both confirmed flaky, pass clean on a stashed
+   pre-change tree; `verify_widget_error_indicator.py` — failed on `OSError: No space
+   left on device`, this machine's `/` was at 100% capacity during the run, unrelated
+   to this change). No slicing/moving (TODO `aa42619`) or DSL (TODO `5e747da`) yet.
 
 5e747da. Design the video-compositing DSL that the video timeline widget's
    editable mode (TODO `aa42619`) will write out: what it specifies (which

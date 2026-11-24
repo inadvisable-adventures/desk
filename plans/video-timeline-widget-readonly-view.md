@@ -1,4 +1,4 @@
-# Video timeline widget: read-only view (TODO `9493c8d`)
+# Video timeline widget: read-only view (TODO `9493c8d`) -- COMPLETED
 
 ## Summary
 

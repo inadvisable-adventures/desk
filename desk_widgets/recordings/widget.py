@@ -30,8 +30,6 @@ import os
 os.environ.setdefault("QT_MEDIA_BACKEND", "darwin")
 
 import logging  # noqa: E402
-from dataclasses import dataclass  # noqa: E402
-from pathlib import Path  # noqa: E402
 
 from PyQt6.QtCore import QPoint, QSizeF, Qt, QTimer, QUrl  # noqa: E402
 from PyQt6.QtGui import QImage, QPainter  # noqa: E402
@@ -50,7 +48,7 @@ from PyQt6.QtWidgets import (  # noqa: E402
     QWidget,
 )
 
-from desk import audio_repair, transcript_pool
+from desk import audio_repair, recording_catalog, transcript_pool
 from desk.geometry import fit_rect
 from desk.recorder_service import RecorderError, RecorderService
 from desk.shell import current_context
@@ -61,19 +59,13 @@ logger = logging.getLogger(__name__)
 
 REFRESH_INTERVAL_MS = 10_000
 KIND_LABELS = {"screen": "Screen", "camera": "Camera", "audio": "Audio", "transcript": "Transcript"}
-# DeskRecorder's own recordings-dir naming (desk.recorder_service.start):
-# "<feature>-<stamp>.<ext>". Transcript sessions live separately, in the
-# transcript pool, keyed by session id rather than a file in this dir.
-_RECORDING_GLOBS = (("screen-*.mp4", "screen"), ("camera-*.mp4", "camera"), ("audio-*.wav", "audio"))
-
-
-@dataclass(frozen=True)
-class Entry:
-    kind: str  # "screen" | "camera" | "audio" | "transcript"
-    name: str  # filename (recordings) or session id (transcript)
-    timestamp_ms: int
-    path: Path | None  # set for screen/camera/audio
-    session: str | None  # set for transcript
+# Entry/scan moved to desk.recording_catalog (TODO 9493c8d) so
+# desk_widgets/video_timeline/widget.py can share this logic instead of
+# a third hand-rolled copy; kept as aliases here so the rest of this
+# module (and anything else referencing Entry by its old home) needs no
+# further change.
+Entry = recording_catalog.Entry
+_scan = recording_catalog.scan
 
 
 def _format_ms(ms: int) -> str:
@@ -83,36 +75,6 @@ def _format_ms(ms: int) -> str:
     if hours:
         return f"{hours}:{minutes:02d}:{seconds:02d}"
     return f"{minutes}:{seconds:02d}"
-
-
-def _scan(service: RecorderService) -> list[Entry]:
-    """Newest first. Both halves (files, transcript sessions) are
-    independently optional -- a Desk with no current directory raises
-    `RecorderError` from either `recordings_dir()` or `pool_dir()`, in
-    which case that half just contributes nothing rather than failing
-    the whole scan."""
-    entries: list[Entry] = []
-    try:
-        recordings_dir = service.recordings_dir()
-    except RecorderError:
-        recordings_dir = None
-    if recordings_dir is not None:
-        for pattern, kind in _RECORDING_GLOBS:
-            for path in recordings_dir.glob(pattern):
-                try:
-                    timestamp_ms = int(path.stat().st_mtime * 1000)
-                except OSError:
-                    continue
-                entries.append(Entry(kind, path.name, timestamp_ms, path, None))
-    try:
-        pool = service.pool_dir()
-    except RecorderError:
-        pool = None
-    if pool is not None:
-        for info in transcript_pool.list_sessions(pool):
-            entries.append(Entry("transcript", info.session, info.modified_ms, None, info.session))
-    entries.sort(key=lambda e: e.timestamp_ms, reverse=True)
-    return entries
 
 
 class _VideoSurface(QWidget):
