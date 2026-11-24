@@ -6,6 +6,29 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
+73bf5ee. Video timeline widget: mouse tool modes, moving ruler ticks, clickable file
+   links, and static bar previews (requested directly by the user after TODO
+   `ffe443b`). Five additions to `desk_widgets/video_timeline/`:
+   1. Two mouse tool modes: Pan/Zoom (today's drag-pans/wheel-zooms default) and
+      Box Zoom (drag draws a selection rectangle; release zooms the view to it;
+      the box itself is never persisted or redrawn afterward).
+   2. Explain the `~` marker to the user directly, and make it self-explanatory
+      in the UI (a caption, not just a lone symbol).
+   3. Ruler ticks move with pan/zoom (fixed "nice" time intervals, not fixed
+      pixel fractions of the view with only their labels updating).
+   4. A matched file-kind recording's name in the point-query readout becomes a
+      clickable link (`current_context.get_centered_widget_opener()`, already
+      exists for exactly this) that opens it in a `video_player` instance.
+   5. Static, by-type bar previews once a bar is wide enough to show them: a
+      low-res waveform (audio, via `wave`), first/last video frame (reusing the
+      existing duration-probing `QMediaPlayer`, last frame optional per the
+      user's own wording), truncated words per transcript segment.
+   Prioritized to the top (direct, live request). Needs a plan before
+   implementing (real design/risk, not a small patch) -- see
+   plans/video-timeline-widget-interaction-and-previews.md.
+
+   [planned: video-timeline-widget-interaction-and-previews.md]
+
 ffe443b. COMPLETED: Revise the video timeline widget (`desk_widgets/video_timeline/`, built for
    TODO `9493c8d`) per the user's own updated spec, given live via a recorded voice
    note (`.desk_temp/timecoded-transcripts/rec-1795481466939-18e7.txt`): an overview
