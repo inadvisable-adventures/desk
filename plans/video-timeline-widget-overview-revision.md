@@ -1,4 +1,4 @@
-# Video timeline widget: all-recordings overview revision (TODO `ffe443b`)
+# Video timeline widget: all-recordings overview revision (TODO `ffe443b`) -- COMPLETED
 
 ## Summary
 

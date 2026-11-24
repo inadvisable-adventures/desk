@@ -6,7 +6,7 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
-ffe443b. Revise the video timeline widget (`desk_widgets/video_timeline/`, built for
+ffe443b. COMPLETED: Revise the video timeline widget (`desk_widgets/video_timeline/`, built for
    TODO `9493c8d`) per the user's own updated spec, given live via a recorded voice
    note (`.desk_temp/timecoded-transcripts/rec-1795481466939-18e7.txt`): an overview
    of *every* existing recording, not a single pick per kind.
@@ -44,7 +44,48 @@ ffe443b. Revise the video timeline widget (`desk_widgets/video_timeline/`, built
    helper, the `_SAFE_PX` clamp fix) carries over into this revision rather
    than being thrown away.
 
-   [planned: video-timeline-widget-overview-revision.md]
+   [planned: video-timeline-widget-overview-revision.md (COMPLETED)]
+
+   COMPLETED 2026-11-23: `desk_widgets/video_timeline/widget.py` rewritten: drops
+   the four pickers and the whole playback mode (no `QVideoSink`/`QAudioOutput`
+   anywhere); `_TimelineRuler` now shows every recording of each kind at once
+   (`dict[str, list[Track]]`), with a separate view window
+   (`_view_start_ms`/`_view_end_ms`) distinct from the full data extent so zoom
+   (mouse wheel, centered on the cursor, clamped to `_MIN_VIEW_SPAN_MS`/
+   `_MAX_VIEW_SPAN_MULTIPLIER`) and pan (click-drag past a small threshold) are
+   meaningful; an `_auto_fit` flag keeps the view following the data extent as
+   async durations resolve, until the user zooms/pans or restores a saved view.
+   `refresh()` caches resolved `Track`s by `(kind, name, session)` so the 10s
+   auto-refresh doesn't re-probe every recording's duration repeatedly. A plain
+   click (not a pan-drag) sets a query point; a label names what's active there
+   per row (the covering transcript segment's own text, for that row). Duration
+   probing uses a bare `QMediaPlayer` with no sink/output at all (lighter, and
+   needed now that many can be alive at once). Widget-local storage persists the
+   view window, not any pick. `effective_start_ms`, `Track`, `segment_covering`,
+   and the `_SAFE_PX` clamp all carry over from `9493c8d` unchanged in spirit.
+   Two real bugs found and fixed during this work, both now in `LEARNINGS.md`:
+   (1) the very first view-fit happened before any file-kind track's duration
+   had actually resolved asynchronously, under-sizing the view forever -- fixed
+   by the `_auto_fit` mode described above; (2) `pyqtSignal(int)` silently wraps
+   an epoch-ms value past the 32-bit C `int` range instead of raising, corrupting
+   the clicked query position with no error at all -- fixed by `pyqtSignal(object)`.
+   Tests: `verify_video_timeline_widget.py` rewritten (38 checks: multi-entry
+   scanning, caching/identity across `refresh()`, the auto-fit widening behavior,
+   zoom-centered-on-cursor and its clamps, pan vs. click-to-query disambiguation,
+   the `pyqtSignal(object)` integrity check, the query readout's containment
+   logic, widget-local storage, and a subprocess-based crash-safety repro for the
+   `_SAFE_PX` clamp -- confirmed each of the three real bugs' own regression
+   checks actually fail against the pre-fix code, not just pass against the fix).
+   `verify_recording_catalog.py`/`verify_recordings_widget.py`/
+   `verify_no_raw_qcombobox.py` re-run clean (untouched by this revision). Full
+   `tests/verify/` suite (258 scripts) re-run clean. Headless-verified and placed
+   live against this project's own real, still-growing recordings (including an
+   actively in-progress one): confirmed real multi-recording scanning/alignment/
+   coloring, and confirmed a seeded (`desk_place_widget`'s `state`) zoomed view
+   window restores and renders correctly. Not yet exercised live: a real mouse
+   wheel-zoom or click-drag-pan or query click (no synthetic input injection
+   available to this agent -- `PARKINGLOT.md`'s parked item), only their
+   headless/seeded-state equivalents.
 
 d95a323. COMPLETED: DeskRecorder streams a low-fps (~2fps) JPEG preview frame per video feature (screen/camera) back to Desk over the existing control socket (`desk.recorder_protocol`), tapping the `QVideoSink` its own `VideoFeature` pipeline already has wired to the same `QMediaCaptureSession` driving its `QMediaRecorder` (currently used only for stall detection). Lets `desk_widgets/video_preview/widget.py` show what DeskRecorder is actually capturing instead of opening an independent `QCamera`/`QScreenCapture` session in Desk's own process, which hit exactly the permission problem DeskRecorder.app was built to solve (TODO `b9689cd`) the moment it was tried live. Confirmed the in-progress recording file itself can't be read instead (`moov atom not found` while DeskRecorder is still writing it). Prioritized to the top.
 

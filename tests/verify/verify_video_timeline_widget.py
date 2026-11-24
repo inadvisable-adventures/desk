@@ -1,12 +1,11 @@
-"""The Video Timeline widget (desk_widgets/video_timeline/, TODO 9493c8d):
-read-only alignment of a recording's screen/camera/audio/transcript on
-one shared time axis. No real DeskRecorder.app and no real video
-decoding needed -- a QMediaPlayer pointed at a non-decodable placeholder
-file never fires durationChanged for real, so this exercises the
-alignment math (frame0_ms sidecar resolution, ruler layout/hit-testing,
-playhead seek/highlight, widget-local storage) by driving the duration
--known and playhead-seek paths directly, the same way
-verify_recordings_widget.py accepts not exercising real playback."""
+"""The Video Timeline widget (desk_widgets/video_timeline/, TODO `ffe443b`,
+revising TODO `9493c8d`): an overview of *every* recording on one
+zoomable/pannable timeline, no preview/playback. No real DeskRecorder.app
+and no real video decoding needed -- a QMediaPlayer pointed at a
+non-decodable placeholder file never fires durationChanged for real, so
+this exercises the alignment/caching/zoom/pan/query math directly, the
+same way verify_recordings_widget.py accepts not exercising real
+playback."""
 import importlib.util
 import os
 import subprocess
@@ -21,14 +20,15 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 import desk.shell.window  # noqa: E402,F401  (must precede QApplication)
 
+from PyQt6.QtCore import QPoint, QPointF, Qt  # noqa: E402
+from PyQt6.QtGui import QWheelEvent  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication(sys.argv)
 
-from desk import recording_catalog, transcript_pool  # noqa: E402
+from desk import transcript_pool  # noqa: E402
 from desk.recorder_service import RecorderService  # noqa: E402
 from desk.shell import current_context  # noqa: E402
-from desk.shell.qt_controls import PaintedComboBox  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("video_timeline_widget", REPO_ROOT / "desk_widgets/video_timeline/widget.py")
 module = importlib.util.module_from_spec(spec)
@@ -57,12 +57,43 @@ def _touch_media(path: Path, offset_s: float, with_sidecar: bool) -> int:
     return exact_ms
 
 
+def _release(ruler, x: float) -> None:
+    """Simulates a plain click (no drag) at ruler-local x, bypassing the
+    real mousePressEvent (which needs a live view already fit) by
+    setting the press state directly -- same shape every other painted
+    -control verify script here uses to drive interaction headlessly."""
+    ruler._press_pos = QPointF(x, 10)
+    ruler._press_view = ruler.view()
+    ruler._dragging = False
+
+    class _FakeRelease:
+        def button(self):
+            return Qt.MouseButton.LeftButton
+
+        def position(self):
+            return QPointF(x, 10)
+
+        def accept(self):
+            pass
+
+    ruler.mouseReleaseEvent(_FakeRelease())
+
+
+def _wheel(ruler, x: float, steps: int) -> None:
+    ev = QWheelEvent(
+        QPointF(x, 10), QPointF(x, 10), QPoint(0, 0), QPoint(0, 120 * steps),
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+    )
+    ruler.wheelEvent(ev)
+
+
 # --- no service at all ---
 current_context.set_recorder_service(None)
 w = module.build()
 check("without a service the widget says so", "not available" in w._banner.text())
-check("every picker is a PaintedComboBox, not a raw QComboBox", all(isinstance(c, PaintedComboBox) for c in w._pickers.values()))
-check("play is disabled with nothing picked", not w._play_button.isEnabled())
+w._ruler.resize(960, 200)
+w.grab()  # must not raise with an empty/invalid view
+check("the ruler shows a placeholder with no data", w._ruler.view() == (0, 0))
 w.close()
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -72,137 +103,195 @@ with tempfile.TemporaryDirectory() as tmp:
     current_context.set_recorder_service(service)
 
     recordings_dir = service.recordings_dir()
-    screen_path = recordings_dir / "screen-20261120-100000.mp4"
-    exact_screen_start = _touch_media(screen_path, offset_s=-100, with_sidecar=True)
-    camera_path = recordings_dir / "camera-20261120-100001.mp4"
-    approx_camera_mtime_ms = int((time.time() - 90) * 1000)
-    _touch_media(camera_path, offset_s=-90, with_sidecar=False)
+    now = time.time()
+    screen1 = recordings_dir / "screen-20261120-100000.mp4"
+    exact_screen1_start = _touch_media(screen1, offset_s=-300, with_sidecar=True)
+    screen2 = recordings_dir / "screen-20261121-100000.mp4"
+    exact_screen2_start = _touch_media(screen2, offset_s=-200, with_sidecar=True)
+    camera1 = recordings_dir / "camera-20261120-100000.mp4"
+    approx_camera_mtime_ms = int((time.time() - 150) * 1000)
+    _touch_media(camera1, offset_s=-150, with_sidecar=False)
 
     pool = service.pool_dir()
-    seg1_start = exact_screen_start + 5_000
-    seg2_start = exact_screen_start + 15_000
+    seg_start = exact_screen1_start + 5_000
     transcript_pool.append_segment(
-        pool,
-        transcript_pool.Segment(session="rec-1", seq=0, start_ms=seg1_start, end_ms=seg1_start + 2_000, text="hello", final=True),
-    )
-    transcript_pool.append_segment(
-        pool,
-        transcript_pool.Segment(
-            session="rec-1", seq=1, start_ms=seg2_start, end_ms=seg2_start + 2_000, text="world", final=False
-        ),
+        pool, transcript_pool.Segment(session="rec-1", seq=0, start_ms=seg_start, end_ms=seg_start + 2_000, text="hello", final=True)
     )
 
     w = module.build()
-    check("the screen picker found the screen entry", w._pickers["screen"].count() == 2)  # "(none)" + 1
-    check("the transcript picker found the transcript session", w._pickers["transcript"].count() == 2)
+    check("every screen recording was found, not just one", len(w._tracks["screen"]) == 2)
+    check("the camera recording was found", len(w._tracks["camera"]) == 1)
+    check("the transcript session was found", len(w._tracks["transcript"]) == 1)
+    check("no audio recordings exist yet", len(w._tracks["audio"]) == 0)
 
-    # -- effective_start_ms: sidecar vs. mtime fallback --
-    screen_entry = next(e for e in recording_catalog.scan(service) if e.kind == "screen")
-    camera_entry = next(e for e in recording_catalog.scan(service) if e.kind == "camera")
-    screen_start, screen_exact = module.effective_start_ms(screen_entry)
-    camera_start, camera_exact = module.effective_start_ms(camera_entry)
-    check("a sidecar's start time is used verbatim", screen_start == exact_screen_start)
-    check("a sidecar-backed track is marked exact", screen_exact is True)
-    check("a missing sidecar falls back to file mtime", abs(camera_start - approx_camera_mtime_ms) <= 1000)
-    check("a mtime-fallback track is marked approximate", camera_exact is False)
+    # -- effective_start_ms: sidecar vs. mtime fallback (unchanged logic) --
+    screen1_track = next(t for t in w._tracks["screen"] if t.entry.name == screen1.name)
+    camera1_track = w._tracks["camera"][0]
+    check("a sidecar's start time is used verbatim", screen1_track.start_ms == exact_screen1_start)
+    check("a sidecar-backed track is marked exact", screen1_track.is_exact is True)
+    check("a missing sidecar falls back to file mtime", abs(camera1_track.start_ms - approx_camera_mtime_ms) <= 1000)
+    check("a mtime-fallback track is marked approximate", camera1_track.is_exact is False)
 
-    # -- picking a screen entry builds its track --
-    w._pickers["screen"].setCurrentIndex(1)
-    app.processEvents()
-    track = w._tracks["screen"]
-    check("picking an entry builds a Track with the right start", track.start_ms == exact_screen_start)
-    check("a track's end is unknown until duration is known", track.end_ms is None)
-    check("play stays disabled while end_ms is unknown", not w._play_button.isEnabled())
-
-    # Found live (a real placed instance against an actual in-progress
-    # DeskRecorder session): a track whose own start is near the left
-    # edge of the span -- true of whichever track happens to define
-    # span_start, "measuring…" or not -- painted its own "measuring…"/
-    # "~" text directly on top of that row's fixed label, since both
-    # started at x=0. Regression check: the time axis itself (where
-    # ms_to_x places anything) must never start to the left of the
-    # reserved label column.
-    w._ruler.resize(1000, 200)  # a width _recompute_span/paintEvent alone wouldn't otherwise need
+    # -- auto-fit: the view must widen as async durations resolve, not
+    # just reflect whatever was known at construction time (a real bug
+    # found live: the very first fit happens before any file-kind
+    # track's QMediaPlayer has reported durationChanged, so naively
+    # fitting only once would under-size the view forever). --
+    view_before_durations = w._ruler.view()
     check(
-        "the time axis starts clear of the fixed label column (no label/measuring-text overlap)",
-        w._ruler.ms_to_x(w._ruler.span()[0]) >= module._LABEL_COLUMN_PX,
+        "before durations resolve, the view is already non-empty (transcript is exact immediately)",
+        view_before_durations[1] > view_before_durations[0],
+    )
+    for key, track in list(w._cache.items()):
+        if key[0] in module.FILE_KINDS and track.end_ms is None:
+            w._on_duration_known(key, track, 30_000)
+    data_start, data_end = w._ruler.data_extent()
+    check("every file-kind track now has a resolved end", all(t.end_ms is not None for lst in w._tracks.values() for t in lst))
+    check("auto-fit widened the view to match the now-larger data extent", w._ruler.view() == (data_start, data_end))
+
+    w._ruler.resize(960, 200)
+    # paintEvent called directly, not via grab(): confirmed grab() on
+    # the composite widget doesn't reliably reach a laid-out child's
+    # own paintEvent in this offscreen setup (see the crash-safety
+    # repro's own comment, further down, for the full story) -- would
+    # silently make this check pass even if painting were actually
+    # broken.
+    from PyQt6.QtGui import QPaintEvent as _QPaintEvent
+    from PyQt6.QtCore import QRect as _QRect
+
+    w._ruler.paintEvent(_QPaintEvent(_QRect(0, 0, w._ruler.width(), w._ruler.height())))
+    check("painting with multiple tracks per row doesn't raise", True)
+
+    # -- zoom: centered on the cursor, clamped both directions --
+    mid_x = (82 + 960 - 8) / 2  # roughly the ruler's own horizontal center
+    cursor_ms_before = w._ruler.x_to_ms(mid_x)
+    before_span = w._ruler.view()[1] - w._ruler.view()[0]
+    _wheel(w._ruler, mid_x, steps=1)
+    after_view = w._ruler.view()
+    after_span = after_view[1] - after_view[0]
+    check("zooming in shrinks the view span", after_span < before_span)
+    check("the auto-fit flag turns off once the user zooms", w._ruler._auto_fit is False)
+    cursor_ms_after = w._ruler.x_to_ms(mid_x)
+    check("the ms under the cursor stays put across a zoom", abs(cursor_ms_after - cursor_ms_before) < 2000)
+    for _ in range(40):
+        _wheel(w._ruler, mid_x, steps=1)
+    check("zooming in repeatedly is clamped to a minimum span", w._ruler.view()[1] - w._ruler.view()[0] >= module._MIN_VIEW_SPAN_MS)
+    for _ in range(60):
+        _wheel(w._ruler, mid_x, steps=-1)
+    full_span = data_end - data_start
+    check(
+        "zooming out repeatedly is clamped to a few multiples of the full data extent",
+        w._ruler.view()[1] - w._ruler.view()[0] <= full_span * module._MAX_VIEW_SPAN_MULTIPLIER + 1,
     )
 
-    w._on_duration_known("screen", 30_000)
-    check("durationChanged resolves end_ms = start + duration", w._tracks["screen"].end_ms == exact_screen_start + 30_000)
-    check("play becomes enabled once a track has a known span", w._play_button.isEnabled())
-    span_start, span_end = w._ruler.span()
-    check("the ruler's span matches the one known track", (span_start, span_end) == (exact_screen_start, exact_screen_start + 30_000))
+    # -- fit-all resets the view and re-enables auto-fit --
+    w._on_fit_clicked()
+    check("Fit All restores the full data extent", w._ruler.view() == (data_start, data_end))
+    check("Fit All re-enables auto-fit", w._ruler._auto_fit is True)
 
-    # -- picking the transcript track extends the span and is exact immediately --
-    w._pickers["transcript"].setCurrentIndex(1)
-    app.processEvents()
-    transcript_track = w._tracks["transcript"]
-    check("a transcript track's start is its earliest segment, not a file mtime", transcript_track.start_ms == seg1_start)
-    check("a transcript track's end is its latest segment", transcript_track.end_ms == seg2_start + 2_000)
-    check("a transcript track is exact with no sidecar involved", transcript_track.is_exact is True)
-    check("segment_covering finds the segment containing a point", module.segment_covering(transcript_track.segments, seg1_start + 500) is not None)
-    check("segment_covering finds nothing between segments", module.segment_covering(transcript_track.segments, seg1_start + 3_000) is None)
+    # -- pan: drag beyond the threshold shifts the view and does not
+    # trigger a query; a plain click (no drag) does the opposite --
+    before_pan = w._ruler.view()
 
-    # -- ruler hit-testing round-trips --
-    w._ruler.resize(1000, 200)
-    mid_ms = seg1_start + 500
-    x = w._ruler.ms_to_x(mid_ms)
-    check("ms_to_x/x_to_ms round-trip within a pixel", abs(w._ruler.x_to_ms(x) - mid_ms) <= 2)
+    class _FakePress:
+        def button(self):
+            return Qt.MouseButton.LeftButton
 
-    # -- seeking moves the playhead, highlights the covering segment --
-    w._on_ruler_playhead_moved(mid_ms)
-    check("seeking sets the playhead", w._playhead_ms == mid_ms)
-    check("seeking inside a segment highlights it", len(w._transcript_view.extraSelections()) == 1)
-    w._on_ruler_playhead_moved(seg1_start + 3_000)
-    check("seeking between segments clears the highlight", len(w._transcript_view.extraSelections()) == 0)
+        def position(self):
+            return QPointF(500, 10)
 
-    # -- a track not covering the current playhead is paused, not errored --
-    far_past = exact_screen_start - 10_000
-    w._playhead_ms = far_past  # bypass the ruler's own clamping to probe _seek_to directly
-    w._seek_to(far_past)
-    check("seeking outside a file track's span doesn't raise", True)
+        def accept(self):
+            pass
 
-    # -- widget-local storage round-trips the picks, not the playhead --
+    w._ruler.mousePressEvent(_FakePress())
+
+    class _FakeMove:
+        def __init__(self, x):
+            self._x = x
+
+        def position(self):
+            return QPointF(self._x, 10)
+
+        def accept(self):
+            pass
+
+    w._ruler.mouseMoveEvent(_FakeMove(500 + module._DRAG_THRESHOLD_PX + 20))
+    check("dragging past the threshold pans the view", w._ruler.view() != before_pan)
+    check("a pan doesn't set a query point", w._query_ms is None)
+
+    class _FakeReleaseAfterDrag:
+        def button(self):
+            return Qt.MouseButton.LeftButton
+
+        def position(self):
+            return QPointF(500 + module._DRAG_THRESHOLD_PX + 20, 10)
+
+        def accept(self):
+            pass
+
+    w._ruler.mouseReleaseEvent(_FakeReleaseAfterDrag())
+    check("releasing after a drag still doesn't set a query point", w._query_ms is None)
+
+    # -- click (no drag) sets a query point and the signal carries the
+    # real value through intact (regression: pyqtSignal(int) silently
+    # wraps an epoch-ms value past the 32-bit C int range; pyqtSignal
+    # (object) is required -- see LEARNINGS.md) --
+    w._on_fit_clicked()  # back to the full, known extent for a clean query test
+    received = []
+    w._ruler.query_requested.connect(lambda ms: received.append(ms))
+    query_x = w._ruler.ms_to_x(seg_start + 1_000)
+    expected_ms = w._ruler.x_to_ms(query_x)  # computed independently of the signal path itself
+    _release(w._ruler, query_x)
+    check("a plain click sets a query point", w._query_ms is not None)
+    check(
+        "the emitted value matches the independently-computed ms exactly (no 32-bit wraparound)",
+        received and received[0] == expected_ms,
+    )
+    check("the readout names the covering transcript segment", '"hello"' in w._readout.text())
+
+    query_x2 = w._ruler.ms_to_x(exact_screen1_start + 100)
+    _release(w._ruler, query_x2)
+    check("the readout names the covering screen recording", screen1.name in w._readout.text())
+    check("a kind with nothing covering the point says so", "Audio: (none)" in w._readout.text())
+
+    # -- widget-local storage persists the view window, not any pick --
+    view_to_persist = w._ruler.view()
     storage = w.get_widget_local_storage()
-    check("storage remembers both picks", set(storage.get("picks", {})) == {"screen", "transcript"})
+    check("storage holds the current view window", storage == {"view_start_ms": view_to_persist[0], "view_end_ms": view_to_persist[1]})
     w2 = module.build()
     w2.set_widget_local_storage(storage)
-    app.processEvents()
-    check("a fresh widget restores the screen pick", w2._pickers["screen"].currentData() is not None and w2._pickers["screen"].currentData().name == screen_entry.name)
-    check("a fresh widget restores the transcript pick", w2._pickers["transcript"].currentData() is not None and w2._pickers["transcript"].currentData().session == "rec-1")
-    w2_span_start, _w2_span_end = w2._ruler.span()
-    check(
-        "a fresh widget starts paused at the beginning of its span, not the old seek position",
-        w2._playhead_ms == w2_span_start,
-    )
+    check("a fresh widget restores the persisted view", w2._ruler.view() == view_to_persist)
+    check("restoring a view turns off auto-fit", w2._ruler._auto_fit is False)
 
-    # -- de-picking a track removes it cleanly --
-    w._pickers["screen"].setCurrentIndex(0)  # "(none)"
-    app.processEvents()
-    check("de-picking a track removes it", "screen" not in w._tracks)
-    check("de-picking a track stops its player", "screen" not in w._players)
+    # -- refresh() caches: an unchanged recording keeps the same Track
+    # object (and doesn't spawn a second duration-probing player) --
+    track_before = w._tracks["screen"][0]
+    players_before = len(w._duration_players)
+    w.refresh()
+    check("an unchanged entry keeps its cached Track identity", w._tracks["screen"][0] is track_before or any(t is track_before for t in w._tracks["screen"]))
+    check("refreshing unchanged entries doesn't spawn new duration probes", len(w._duration_players) == players_before)
+
+    # -- a deleted recording drops out of the cache and its tracks --
+    screen2.unlink()
+    Path(f"{screen2}.frame0_ms").unlink(missing_ok=True)
+    w.refresh()
+    check("a deleted recording's track is gone", not any(t.entry.name == screen2.name for t in w._tracks["screen"]))
+    check("...and its cache entry is gone too", not any(k[1] == screen2.name for k in w._cache))
 
     w.close()
     w2.close()
 
-# -- a real crash, reported live: two picked tracks from very different
-# real-world times (the four pickers are independent -- nothing stops
-# this) can put a still-"measuring…" track's own start astronomically
-# far outside the current (tiny) span, which used to overflow Qt's
-# 32-bit drawLine/drawText int arguments (OverflowError) once the
-# resulting pixel coordinate passed roughly +/-2.1 billion.
-#
-# Run in a SEPARATE PROCESS, not inline: confirmed directly that the
-# pre-fix code doesn't just raise a catchable Python OverflowError --
-# once PyQt's paintEvent override raises partway through issuing
-# QPainter commands, the C++ painting state is left inconsistent and
-# the whole process later aborts (SIGABRT), regardless of whether
-# Python code here wraps the call in a try/except. A subprocess crash
-# is reported as a nonzero/negative return code, not an exception this
-# process could catch -- which also means this is the only way to keep
-# the regression from taking the rest of this script's own checks down
-# with it.
+# -- crash safety, carried over from 9493c8d's own live-found bug: a
+# recording whose duration never resolves (e.g. in-progress, no moov
+# atom yet) sitting far outside another, tiny-span recording's time
+# must never crash the process. Showing *everything* at once (this
+# revision's whole point) makes this the normal case, not a
+# constructed edge case -- even more reason to keep this check. Run in
+# a SEPARATE PROCESS: confirmed (TODO 9493c8d) that the pre-fix
+# OverflowError isn't just a catchable Python exception -- once
+# paintEvent raises partway through issuing QPainter commands, the
+# C++ painting state is left inconsistent and the process later
+# aborts (SIGABRT) regardless of any Python-level try/except.
 with tempfile.TemporaryDirectory() as tmp2:
     desk_dir2 = Path(tmp2)
     service2 = RecorderService(launcher=lambda *a: None, app_locator=lambda: None)
@@ -225,6 +314,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, {str(REPO_ROOT / "src")!r})
 import desk.shell.window
 from PyQt6.QtWidgets import QApplication
+from PyQt6.QtGui import QPaintEvent
+from PyQt6.QtCore import QRect
 app = QApplication(sys.argv)
 from desk.recorder_service import RecorderService
 from desk.shell import current_context
@@ -236,25 +327,36 @@ service = RecorderService(launcher=lambda *a: None, app_locator=lambda: None)
 service.configure(lambda: __import__("pathlib").Path({str(desk_dir2)!r}), None)
 current_context.set_recorder_service(service)
 w = module.build()
-w._pickers["screen"].setCurrentIndex(1)
-app.processEvents()
-w._pickers["transcript"].setCurrentIndex(1)
-app.processEvents()
-assert w._ruler.span()[1] - w._ruler.span()[0] < 10_000, "repro precondition: span should be tiny"
-assert w._tracks["screen"].start_ms - w._ruler.span()[1] > 1_000_000_000, "repro precondition: start should be far outside the span"
+assert w._ruler.data_extent()[1] - w._ruler.data_extent()[0] < 10_000, "repro precondition: span should be tiny"
+assert len(w._tracks["screen"]) == 1 and w._tracks["screen"][0].end_ms is None, "repro precondition: screen track should still be measuring"
+assert w._tracks["screen"][0].start_ms - w._ruler.data_extent()[1] > 1_000_000_000, "repro precondition: start should be far outside the span"
 w._ruler.resize(960, 200)
-w.grab()  # forces a real paintEvent, not just a scheduled update()
-w._ruler.set_playhead(w._tracks["screen"].start_ms)  # the user's exact crash site
-w.grab()
+# Call paintEvent directly, with no .show()/processEvents() first:
+# confirmed directly, twice over, that both of the more "realistic"
+# -looking alternatives are false negatives in this offscreen setup --
+# grab() on the *composite* widget doesn't reliably reach a laid-out
+# child's own paintEvent at all (layout can resize the ruler out from
+# under a manual .resize() before grab()'s internal render() pass),
+# and show()+processEvents() before a manual paintEvent() call leaves
+# the widget unable to get an active QPainter at all ("Paint device
+# returned engine == 0"), which silently no-ops every painter call
+# before the risky one is ever reached -- the *opposite* of what
+# would have been reasonable to assume (that showing the widget first
+# makes the repro more faithful, not less). A bare, never-shown
+# widget's own paintEvent, called directly, is what actually,
+# reliably exercises the same code path a real on-screen repaint
+# would -- confirmed to both crash on the pre-fix code and not crash
+# on the fix, repeatably.
+w._ruler.paintEvent(QPaintEvent(QRect(0, 0, w._ruler.width(), w._ruler.height())))
 print("REPRO_SURVIVED")
 """
     result = subprocess.run([sys.executable, "-c", repro_script], capture_output=True, text=True, timeout=30)
     check(
-        "the far-apart repro's own preconditions held (tiny span, wildly-out-of-span start)",
+        "the far-apart repro's own preconditions held (tiny span, wildly-out-of-span, still-measuring track)",
         "AssertionError" not in result.stderr,
     )
     check(
-        "painting a wildly-out-of-span track no longer crashes the process",
+        "showing every recording at once, including a far-apart one, no longer crashes the process",
         result.returncode == 0 and "REPRO_SURVIVED" in result.stdout,
     )
 
