@@ -6,6 +6,46 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
+ffe443b. Revise the video timeline widget (`desk_widgets/video_timeline/`, built for
+   TODO `9493c8d`) per the user's own updated spec, given live via a recorded voice
+   note (`.desk_temp/timecoded-transcripts/rec-1795481466939-18e7.txt`): an overview
+   of *every* existing recording, not a single pick per kind.
+   - Show every screen/camera/audio recording and every transcript session that
+     exists (via `desk.recording_catalog.scan`) on one real timeline at once --
+     replace the four `PaintedComboBox` pickers (one entry at a time) with the
+     full set, still grouped into the same four rows (Screen/Camera/Audio/
+     Transcript) but each row holding one bar per recording of that kind, each
+     positioned/sized by its own real start/end time.
+   - Remove the preview/playback mode entirely for now: no `Play` button, no
+     `QMediaPlayer`-driven video surfaces, no shared playhead advancing
+     anything. Explicitly deferred ("something we eventually want"), not
+     dropped -- keep the alignment/duration-probing machinery
+     (`effective_start_ms`, a `QMediaPlayer` used only to learn `durationChanged`)
+     since the bars still need real spans; just don't expose transport controls
+     or a visible decoded frame.
+   - Add zoom and pan on the timeline itself, independent of the Workspace
+     Canvas's own canvas-level zoom (same category of thing as the zoom/pan
+     idea already parked for the SVG Viewer widget in `PARKINGLOT.md`) --
+     the view window (not the full data extent) is what `ms_to_x`/`x_to_ms`
+     scale against now.
+   - At any given point on the timeline, show what each row's active
+     recording is there (a hover/click readout naming the recording(s) live
+     at that point) -- not millisecond-precise, and not tied to playback.
+   - Not expected to need to handle a large number of recordings well (the
+     user's own words: "there shouldn't be so many recordings that that is a
+     mess") -- no virtualization/pagination needed, a plain loop over
+     `scan()`'s results is fine.
+   Prioritized to the top (the user asked for this directly, live). Needs a
+   fresh plan before implementing -- this is a substantial enough change in
+   direction from `9493c8d`'s own plan to warrant one, not just patched in
+   place. `9493c8d` itself stays `COMPLETED` as an accurate record of what
+   was actually built then, not marked `SUPERSEDED` -- most of its
+   underlying work (the `recording_catalog` extraction, the alignment
+   helper, the `_SAFE_PX` clamp fix) carries over into this revision rather
+   than being thrown away.
+
+   [planned: video-timeline-widget-overview-revision.md]
+
 d95a323. COMPLETED: DeskRecorder streams a low-fps (~2fps) JPEG preview frame per video feature (screen/camera) back to Desk over the existing control socket (`desk.recorder_protocol`), tapping the `QVideoSink` its own `VideoFeature` pipeline already has wired to the same `QMediaCaptureSession` driving its `QMediaRecorder` (currently used only for stall detection). Lets `desk_widgets/video_preview/widget.py` show what DeskRecorder is actually capturing instead of opening an independent `QCamera`/`QScreenCapture` session in Desk's own process, which hit exactly the permission problem DeskRecorder.app was built to solve (TODO `b9689cd`) the moment it was tried live. Confirmed the in-progress recording file itself can't be read instead (`moov atom not found` while DeskRecorder is still writing it). Prioritized to the top.
 
    [planned: deskrecorder-live-preview-frames.md (COMPLETED)]
