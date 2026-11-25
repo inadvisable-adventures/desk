@@ -6,6 +6,49 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
+e16114d. COMPLETED: Video Timeline widget: redo how transcripts are
+   shown, requested directly by the user. Conceptualize a transcript
+   first as a single file, like every other kind, rather than strictly
+   as individual "phrases": (1) in the ruler, paint the transcript
+   track's own full start..end span at 50% opacity (same bar treatment
+   every other kind gets), with each individual phrase (segment)
+   overlaid solid/full-opacity with its words, as already done. (2) In
+   the detail table, the Details column for a transcript row is now
+   `name@time` (the file identified like any other kind, qualified by
+   the active phrase's own time) instead of the phrase's raw text. (3)
+   The embedded viewer, which has no file to play for a transcript row,
+   now shows the *whole* session's transcript text with that phrase
+   highlighted and scrolled into view, instead of just clearing with
+   "no media file."
+
+   [planned: video-timeline-transcript-as-single-file.md (COMPLETED)]
+
+   COMPLETED 2026-11-24: New `DetailRow` dataclass (replacing the old
+   bare 5-tuple `_row_for_kind`/`_set_detail_rows` shape) carries a
+   transcript row's whole `segments` tuple plus the one `Segment`
+   active at the query point, alongside the existing `path` (file
+   kinds). `_DetailMediaViewer` gained a third `_media_stack` page,
+   `_transcript_view` (a `QPlainTextEdit`), and `set_transcript(
+   segments, highlight, label)`: renders every segment as its own
+   timestamped line (same format as `desk_widgets/recordings/widget
+   .py`'s own `_load_transcript`) and highlights+scrolls to the active
+   one via a `QTextEdit.ExtraSelection` (per `LEARNINGS.md`'s own note
+   on `QPlainTextEdit.setExtraSelections`' real argument type).
+   `_TimelineRuler.paintEvent`'s transcript branch now fills the
+   track's own `start_ms..end_ms` span with a copy of the row's color
+   at alpha 128 before overlaying each segment's existing solid bar --
+   a copy, not a mutation of the shared per-kind `QColor`, so the
+   full-opacity segment fills right after aren't affected.
+   Tests: `verify_video_timeline_widget.py` grew from 111 to 120 checks
+   (Details column format, `set_transcript` called with the right
+   segments/highlight/label on real row selection, the viewer's own
+   full-text + single-highlighted-line + disabled-transport behavior,
+   `clear()` resetting it). Full `tests/verify/` suite (272
+   non-`disabled_` scripts) re-run clean.
+   **Live verification not done** -- same reasoning as TODO `67fb7cd`'s
+   own Status section (a canvas interaction/visual check only the user
+   can make); the placed instance (`28c96d12`) will show `[STALE]`.
+
 2d6f8bd. COMPLETED: Video Timeline widget's embedded detail viewer
    (`_DetailMediaViewer`, TODO `a28aa17`): requested directly by the
    user to get "similar functionality" to what TODO `67fb7cd` just

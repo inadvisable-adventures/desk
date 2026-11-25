@@ -33,6 +33,7 @@ import PyQt6.QtWidgets as qtw  # noqa: E402
 from desk import recording_catalog, transcript_pool, video_sessions  # noqa: E402
 from desk.recorder_service import RecorderService  # noqa: E402
 from desk.shell import current_context  # noqa: E402
+from desk.widget_logs import format_time_iso  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("video_timeline_widget", REPO_ROOT / "desk_widgets/video_timeline/widget.py")
 module = importlib.util.module_from_spec(spec)
@@ -265,7 +266,25 @@ with tempfile.TemporaryDirectory() as tmp:
         "the emitted value matches the independently-computed ms exactly (no 32-bit wraparound)",
         received and received[0] == expected_ms,
     )
-    check("the detail table names the covering transcript segment", _detail_cell(w, "transcript", 1) == "hello")
+    # TODO 67fb7cd: the Details column names the file (session) and the
+    # active phrase's own time, not the phrase's text -- the full text
+    # moved to the embedded viewer (checked below via set_transcript).
+    expected_phrase_start_text = format_time_iso(seg_start)[11:19]
+    check(
+        "the detail table's Details column is name@time, not the phrase text",
+        _detail_cell(w, "transcript", 1) == f"rec-1@{expected_phrase_start_text}",
+    )
+
+    transcript_calls = []
+    w._viewer.set_transcript = lambda segments, highlight, label: transcript_calls.append((segments, highlight, label))
+    _select_detail_row(w, "transcript")
+    transcript_track = w._tracks["transcript"][0]
+    check(
+        "selecting a transcript row with a covering phrase shows the whole transcript, highlighting it",
+        transcript_calls
+        == [(transcript_track.segments, transcript_track.segments[0], f"rec-1@{expected_phrase_start_text}")],
+    )
+    del w._viewer.set_transcript  # restore the real method for what follows
 
     query_x2 = w._ruler.ms_to_x(exact_screen1_start + 100)
     _release(w._ruler, query_x2)
@@ -445,6 +464,23 @@ with tempfile.TemporaryDirectory() as tmp:
     check("selecting a video file shows the video-surface page", viewer._media_stack.currentIndex() == 0)
     viewer.clear()
     check("clearing resets back to the video-surface page", viewer._media_stack.currentIndex() == 0)
+
+    # TODO 67fb7cd: a transcript row has no file -- the viewer shows the
+    # *whole* session's text instead, with the queried phrase highlighted.
+    seg_a = transcript_pool.Segment(session="s", seq=0, start_ms=0, end_ms=1_000, text="first phrase", final=True)
+    seg_b = transcript_pool.Segment(session="s", seq=1, start_ms=1_000, end_ms=2_000, text="second phrase", final=True)
+    viewer.set_transcript((seg_a, seg_b), seg_b, "s@00:00:01")
+    check("selecting a transcript row shows the transcript page", viewer._media_stack.currentIndex() == 2)
+    check("the viewer's label is the name@time passed in", viewer._name_label.text() == "s@00:00:01")
+    check("playback controls are disabled for a transcript (nothing to play)", not viewer._play_button.isEnabled() and not viewer._slider.isEnabled())
+    full_text = viewer._transcript_view.toPlainText()
+    check("the full transcript (both phrases) is shown, not just the queried one", "first phrase" in full_text and "second phrase" in full_text)
+    check("exactly one line is highlighted (the queried phrase)", len(viewer._transcript_view.extraSelections()) == 1)
+    highlighted_text = viewer._transcript_view.extraSelections()[0].cursor.selectedText()
+    check("the highlighted line is the queried phrase, not the other one", "second phrase" in highlighted_text and "first phrase" not in highlighted_text)
+    viewer.clear()
+    check("clearing drops the highlight", viewer._transcript_view.extraSelections() == [])
+    check("clearing resets to the video-surface page even from the transcript page", viewer._media_stack.currentIndex() == 0)
 
     check("the slider's live-drag signal is wired up", viewer._slider.receivers(viewer._slider.sliderMoved) > 0)
     check(

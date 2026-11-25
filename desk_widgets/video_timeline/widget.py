@@ -37,7 +37,7 @@ from dataclasses import dataclass, field  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 from PyQt6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, QUrl, pyqtSignal  # noqa: E402
-from PyQt6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPen  # noqa: E402
+from PyQt6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPen, QTextCursor  # noqa: E402
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink  # noqa: E402
 from PyQt6.QtWidgets import (  # noqa: E402
     QAbstractItemView,
@@ -45,11 +45,13 @@ from PyQt6.QtWidgets import (  # noqa: E402
     QHeaderView,
     QInputDialog,
     QLabel,
+    QPlainTextEdit,
     QPushButton,
     QSlider,
     QStackedLayout,
     QTableWidget,
     QTableWidgetItem,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -218,6 +220,28 @@ def segment_covering(segments: tuple, ms: int):
         elif segment.start_ms <= ms <= segment.end_ms:
             return segment
     return None
+
+
+@dataclass
+class DetailRow:
+    """One row of `VideoTimelineWidget._detail_table` (TODO `a28aa17`),
+    returned by `_row_for_kind` and consumed by `_set_detail_rows`/
+    `_on_detail_row_selected`. `path` is set for a file-kind row with
+    something active; `transcript_segments`/`transcript_highlight` are
+    set for a transcript row with a covering phrase (TODO `67fb7cd`'s
+    "conceptualize the transcript as a single file" revision) -- the
+    *whole* session's segments (for the viewer's full-transcript
+    display) plus which one is active at the query point (for
+    highlighting it there). A "(none)" row (nothing of this kind
+    active) carries neither."""
+
+    kind: str
+    details: str
+    start_text: str
+    duration_text: str
+    path: Path | None = None
+    transcript_segments: tuple = field(default_factory=tuple)
+    transcript_highlight: object = None
 
 
 def _entry_key(entry: "recording_catalog.Entry") -> tuple:
@@ -480,6 +504,24 @@ class _TimelineRuler(QWidget):
             color = colors[kind]
             for track in self._tracks.get(kind, ()):
                 if kind == "transcript":
+                    # Conceptualized first as a single file, same as
+                    # every other kind (TODO 67fb7cd): the *whole*
+                    # session's own span (start_ms..end_ms, already
+                    # resolved immediately -- see Track's own
+                    # docstring) gets the same full-opacity-elsewhere
+                    # bar treatment, just at half opacity so it reads
+                    # as a backdrop. Each individual phrase (segment)
+                    # is then overlaid at full opacity with its own
+                    # words, same as before -- a copy of `color`, not
+                    # a mutation of it, so the later full-opacity
+                    # `fillRect(bar, color)` calls for those segments
+                    # aren't affected.
+                    if track.end_ms is not None:
+                        x0, x1 = self.ms_to_x(track.start_ms), self.ms_to_x(track.end_ms)
+                        bar = QRectF(x0, row_top + 4, max(1.0, x1 - x0), _RULER_ROW_PX - 8)
+                        faded = QColor(color)
+                        faded.setAlpha(128)
+                        painter.fillRect(bar, faded)
                     for segment in track.segments:
                         x0, x1 = self.ms_to_x(segment.start_ms), self.ms_to_x(segment.end_ms)
                         bar = QRectF(x0, row_top + 4, max(1.0, x1 - x0), _RULER_ROW_PX - 8)
@@ -787,16 +829,30 @@ class _DetailMediaViewer(QWidget):
     `_set_detail_rows`'s `blockSignals` around restoring the selected
     row means a routine rebuild never re-fires `_on_detail_row_selected`
     in the first place -- so there's no equivalent root-cause fix
-    needed here."""
+    needed here.
+
+    A third `_media_stack` page, `_transcript_view`, handles a
+    transcript row (`set_transcript`): there's no file to play, so
+    instead it shows the *whole* session's transcript text, with the
+    query point's own covering phrase highlighted (a `QTextEdit
+    .ExtraSelection` -- `LEARNINGS.md` notes `QPlainTextEdit
+    .setExtraSelections` takes that type, not a nonexistent
+    `QPlainTextEdit.ExtraSelection`) and scrolled into view -- the same
+    "conceptualize the transcript as a single file" revision (TODO
+    `67fb7cd`) that changed how the ruler paints a transcript track and
+    how the detail table's own Details column names it."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._surface = _VideoSurface()
         self._waveform_view = _WaveformView()
         self._waveform_view.seek_requested.connect(self._on_seek_requested)
+        self._transcript_view = QPlainTextEdit()
+        self._transcript_view.setReadOnly(True)  # content, not a label: selectable so it can be copied
         self._media_stack = QStackedLayout()
         self._media_stack.addWidget(self._surface)  # index 0
         self._media_stack.addWidget(self._waveform_view)  # index 1
+        self._media_stack.addWidget(self._transcript_view)  # index 2
         media_visual = QWidget()
         media_visual.setLayout(self._media_stack)
 
@@ -857,6 +913,7 @@ class _DetailMediaViewer(QWidget):
         self._player.stop()
         self._surface.clear()
         self._waveform_view.clear()
+        self._transcript_view.setExtraSelections([])
         self._player.setSource(QUrl.fromLocalFile(str(path)))
         self._name_label.setText(label)
         self._play_button.setEnabled(True)
@@ -867,11 +924,54 @@ class _DetailMediaViewer(QWidget):
         else:
             self._media_stack.setCurrentIndex(0)
 
+    def set_transcript(self, segments: tuple, highlight, label: str) -> None:
+        """A transcript row has no file to play -- shows the *whole*
+        session's own text instead (TODO `67fb7cd`), not just the one
+        phrase active at the query point, with `highlight` (a
+        `desk.transcript_pool.Segment`, one of `segments`) marked and
+        scrolled into view. Same per-line format as `desk_widgets/
+        recordings/widget.py`'s own `_load_transcript`."""
+        self._player.stop()
+        self._player.setSource(QUrl())
+        self._surface.clear()
+        self._waveform_view.clear()
+        self._media_stack.setCurrentIndex(2)
+        self._name_label.setText(label)
+        self._play_button.setEnabled(False)
+        self._slider.setEnabled(False)
+        self._slider.setRange(0, 0)
+        self._time_label.setText("0:00 / 0:00")
+        lines = []
+        highlight_line = None
+        for i, segment in enumerate(segments):
+            if segment is highlight:
+                highlight_line = i
+            prefix = "" if segment.final else "~"
+            lines.append(f"[{format_time_iso(segment.start_ms)[11:19]}]{prefix} {segment.text}")
+        self._transcript_view.setPlainText("\n".join(lines) if lines else "(empty transcript)")
+        if highlight_line is not None:
+            self._highlight_transcript_line(highlight_line)
+        else:
+            self._transcript_view.setExtraSelections([])
+
+    def _highlight_transcript_line(self, line_index: int) -> None:
+        block = self._transcript_view.document().findBlockByNumber(line_index)
+        cursor = QTextCursor(block)
+        cursor.select(QTextCursor.SelectionType.LineUnderCursor)
+        selection = QTextEdit.ExtraSelection()
+        selection.cursor = cursor
+        selection.format.setBackground(QColor(255, 230, 80, 90))
+        self._transcript_view.setExtraSelections([selection])
+        self._transcript_view.setTextCursor(cursor)
+        self._transcript_view.ensureCursorVisible()
+
     def clear(self, message: str = "Select a row to view its recording.") -> None:
         self._player.stop()
         self._player.setSource(QUrl())
         self._surface.clear()
         self._waveform_view.clear()
+        self._transcript_view.clear()
+        self._transcript_view.setExtraSelections([])
         self._media_stack.setCurrentIndex(0)
         self._name_label.setText(message)
         self._play_button.setEnabled(False)
@@ -1040,10 +1140,9 @@ class VideoTimelineWidget(QWidget):
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self._detail_table.itemSelectionChanged.connect(self._on_detail_row_selected)
         self._detail_table.setMinimumHeight(180)
-        # Parallel to the table's own rows: (kind, path or None) --
-        # path is None for a transcript row (no file) or a "(none)"
-        # row (nothing active for that kind at the queried point).
-        self._detail_paths: list[tuple[str, Path | None]] = []
+        # Parallel to the table's own rows -- see DetailRow's own
+        # docstring for what each one carries.
+        self._detail_rows: list[DetailRow] = []
 
         self._viewer = _DetailMediaViewer()
         self._viewer.setMinimumHeight(180)
@@ -1405,28 +1504,31 @@ class VideoTimelineWidget(QWidget):
         self._ruler.set_query(ms)
         self._update_detail_panel()
 
-    def _row_for_kind(self, kind: str, ms: int) -> tuple[str, str, str, str, Path | None]:
-        """(kind, details, start_text, duration_text, path) for
-        whichever of `kind`'s tracks is active at `ms` -- `path` is the
-        file to hand to `_DetailMediaViewer` on selection, `None` for a
-        transcript row (no file) or when nothing of this kind is
-        active. The Start column reuses the ruler's own `~` convention
+    def _row_for_kind(self, kind: str, ms: int) -> DetailRow:
+        """The `DetailRow` for whichever of `kind`'s tracks is active
+        at `ms`. The Start column reuses the ruler's own `~` convention
         for an approximate start (TODO `73bf5ee`'s legend, directly
         above this table, already explains it) instead of repeating
-        "approximate" in prose the way the old readout did."""
+        "approximate" in prose the way the old readout did. A
+        transcript row's own Details column is `name@time` (TODO
+        `67fb7cd`) -- the session identified like any other kind's own
+        file, qualified with the active phrase's own time -- not the
+        phrase's text, which the embedded viewer now shows in full
+        instead (`_on_detail_row_selected` -> `set_transcript`)."""
         for track in self._tracks.get(kind, ()):
             if kind == "transcript":
                 segment = segment_covering(track.segments, ms)
                 if segment is not None:
                     duration = _format_duration(segment.end_ms - segment.start_ms)
                     start_text = format_time_iso(segment.start_ms)[11:19]
-                    return kind, segment.text, start_text, duration, None
+                    details = f"{track.entry.name}@{start_text}"
+                    return DetailRow(kind, details, start_text, duration, transcript_segments=track.segments, transcript_highlight=segment)
             elif track.end_ms is not None and track.start_ms <= ms <= track.end_ms:
                 duration = _format_duration(track.end_ms - track.start_ms)
                 approx = "~" if not track.is_exact else ""
                 start_text = approx + format_time_iso(track.start_ms)[11:19]
-                return kind, track.entry.name, start_text, duration, track.entry.path
-        return kind, "(none)", "", "", None
+                return DetailRow(kind, track.entry.name, start_text, duration, path=track.entry.path)
+        return DetailRow(kind, "(none)", "", "")
 
     def _update_detail_panel(self) -> None:
         if self._query_ms is None:
@@ -1439,7 +1541,7 @@ class VideoTimelineWidget(QWidget):
         self._query_caption.setText(f"At {when}:")
         self._set_detail_rows(rows)
 
-    def _set_detail_rows(self, rows: list[tuple[str, str, str, str, "Path | None"]]) -> None:
+    def _set_detail_rows(self, rows: list[DetailRow]) -> None:
         """Rebuilds the table from `rows` (see `_row_for_kind`), fixed
         kind-to-row-index order (`TRACK_KINDS`). Preserves whatever row
         was selected across the rebuild -- without this, every routine
@@ -1453,13 +1555,12 @@ class VideoTimelineWidget(QWidget):
         previous_row = self._detail_table.currentRow()
         self._detail_table.blockSignals(True)
         self._detail_table.setRowCount(len(rows))
-        self._detail_paths = []
-        for row, (kind, details, start_text, duration_text, path) in enumerate(rows):
-            for col, text in enumerate((TRACK_LABELS[kind], details, start_text, duration_text)):
+        self._detail_rows = list(rows)
+        for row, r in enumerate(rows):
+            for col, text in enumerate((TRACK_LABELS[r.kind], r.details, r.start_text, r.duration_text)):
                 item = QTableWidgetItem(text)
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self._detail_table.setItem(row, col, item)
-            self._detail_paths.append((kind, path))
         if rows and 0 <= previous_row < len(rows):
             self._detail_table.setCurrentCell(previous_row, 0)
         self._detail_table.blockSignals(False)
@@ -1471,18 +1572,22 @@ class VideoTimelineWidget(QWidget):
         (TODO `a28aa17`, replacing the old clickable-file-link hand-off
         to a separate `video_player` instance, which didn't surface a
         preview for the user live) -- loads the row's file straight
-        into the embedded viewer beside the table. A transcript row or
-        a "(none)" row (both carry `path is None`) clears the viewer
-        with an explanatory message instead of silently doing
-        nothing."""
+        into the embedded viewer beside the table. A transcript row
+        with a covering phrase shows the whole transcript instead,
+        highlighting it (TODO `67fb7cd`). A "(none)" row, or a
+        transcript row with nothing covering the query point, clears
+        the viewer with an explanatory message instead of silently
+        doing nothing."""
         row = self._detail_table.currentRow()
-        if row < 0 or row >= len(self._detail_paths):
+        if row < 0 or row >= len(self._detail_rows):
             return
-        kind, path = self._detail_paths[row]
-        if path is not None:
-            self._viewer.set_file(path, self._detail_table.item(row, 1).text(), kind)
+        r = self._detail_rows[row]
+        if r.kind == "transcript" and r.transcript_highlight is not None:
+            self._viewer.set_transcript(r.transcript_segments, r.transcript_highlight, r.details)
+        elif r.path is not None:
+            self._viewer.set_file(r.path, r.details, r.kind)
         else:
-            self._viewer.clear(f"No media file for {TRACK_LABELS[kind]} at this time.")
+            self._viewer.clear(f"No media file for {TRACK_LABELS[r.kind]} at this time.")
 
     # -- widget-local storage: persist the view window, not any pick
     # (there isn't one anymore) -- restored after this widget's own
