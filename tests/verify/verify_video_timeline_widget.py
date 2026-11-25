@@ -83,6 +83,20 @@ def _release(ruler, x: float) -> None:
     ruler.mouseReleaseEvent(_FakeRelease())
 
 
+def _detail_cell(w, kind: str, col: int) -> str:
+    """Text of `w._detail_table`'s cell for `kind`'s fixed row (columns:
+    0=Kind, 1=Details, 2=Start, 3=Duration) -- TODO `a28aa17`'s
+    replacement for the old free-text readout."""
+    row = module.TRACK_KINDS.index(kind)
+    item = w._detail_table.item(row, col)
+    return item.text() if item is not None else ""
+
+
+def _select_detail_row(w, kind: str) -> None:
+    row = module.TRACK_KINDS.index(kind)
+    w._detail_table.setCurrentCell(row, 0)
+
+
 def _wheel(ruler, x: float, steps: int) -> None:
     ev = QWheelEvent(
         QPointF(x, 10), QPointF(x, 10), QPoint(0, 0), QPoint(0, 120 * steps),
@@ -251,12 +265,12 @@ with tempfile.TemporaryDirectory() as tmp:
         "the emitted value matches the independently-computed ms exactly (no 32-bit wraparound)",
         received and received[0] == expected_ms,
     )
-    check("the readout names the covering transcript segment", '"hello"' in w._readout.text())
+    check("the detail table names the covering transcript segment", _detail_cell(w, "transcript", 1) == "hello")
 
     query_x2 = w._ruler.ms_to_x(exact_screen1_start + 100)
     _release(w._ruler, query_x2)
-    check("the readout names the covering screen recording", screen1.name in w._readout.text())
-    check("a kind with nothing covering the point says so", "Audio: (none)" in w._readout.text())
+    check("the detail table names the covering screen recording", _detail_cell(w, "screen", 1) == screen1.name)
+    check("a kind with nothing covering the point says so", _detail_cell(w, "audio", 1) == "(none)")
 
     # -- widget-local storage persists the view window, not any pick --
     view_to_persist = w._ruler.view()
@@ -361,33 +375,49 @@ with tempfile.TemporaryDirectory() as tmp:
     check("the always-present legend explains the ~ marker", "approximate" in w._legend.text().lower())
     w._on_fit_clicked()
 
-    # -- TODO 73bf5ee: clickable file links in the readout ------------------
+    # -- TODO a28aa17: selecting a detail-table row plays it in the
+    # embedded viewer, replacing the old clickable-file-link hand-off
+    # to a separate video_player instance -----------------------------
     w._on_fit_clicked()
     w._query_ms = None
     screen_query_x = w._ruler.ms_to_x(screen1_track.start_ms + 100)
     _release(w._ruler, screen_query_x)
-    readout_html = w._readout.text()
-    check("a matched file-kind recording renders as a link", f'<a href="file://{screen1}"' in readout_html or "<a href=" in readout_html)
-    check("the link's own text is the file name", f">{screen1.name}<" in readout_html)
+    check("a matched file-kind recording's name appears in the Details column", _detail_cell(w, "screen", 1) == screen1.name)
 
-    opened = []
-    current_context.set_centered_widget_opener(lambda widget_id, path=None, **kw: opened.append((widget_id, path)))
-    try:
-        href = QUrl.fromLocalFile(str(screen1)).toString()
-        w._on_readout_link(href)
-        check("clicking the link opens video_player with the right path", opened == [("video_player", screen1)])
-    finally:
-        current_context.set_centered_widget_opener(None)
-    opened.clear()
-    w._on_readout_link(QUrl.fromLocalFile(str(screen1)).toString())
-    check("no opener registered is a silent no-op, not an error", opened == [])
+    set_file_calls = []
+    w._viewer.set_file = lambda path, label: set_file_calls.append((path, label))
+    _select_detail_row(w, "screen")
+    check(
+        "selecting the screen row loads its file into the embedded viewer",
+        set_file_calls == [(screen1, screen1.name)],
+    )
 
-    # Camera's track is mtime-approximate (no sidecar) -- its readout
-    # entry should say so.
+    clear_calls = []
+    w._viewer.clear = lambda message="": clear_calls.append(message)
+    _select_detail_row(w, "transcript")
+    check("selecting a transcript row (no file) clears the viewer with a message instead", len(clear_calls) == 1 and clear_calls[0])
+    clear_calls.clear()
+    _select_detail_row(w, "audio")  # nothing active for audio at this query point
+    check("selecting a (none) row also clears the viewer with a message", len(clear_calls) == 1 and clear_calls[0])
+
+    # -- selection survives a routine refresh()/table rebuild: the user
+    # shouldn't lose their place mid-playback just because the table
+    # repopulates every 10s --
+    set_file_calls.clear()
+    _select_detail_row(w, "screen")
+    check("re-selecting the screen row loads it again", set_file_calls == [(screen1, screen1.name)])
+    set_file_calls.clear()
+    row_before_refresh = w._detail_table.currentRow()
+    w.refresh()
+    check("the same row stays selected across a refresh() table rebuild", w._detail_table.currentRow() == row_before_refresh)
+    check("a routine rebuild doesn't reload the still-selected file", set_file_calls == [])
+
+    # Camera's track is mtime-approximate (no sidecar) -- its Start
+    # column should carry the "~" marker the legend explains.
     w._query_ms = None
     camera_query_x = w._ruler.ms_to_x(camera1_track.start_ms + 100)
     _release(w._ruler, camera_query_x)
-    check("an approximate track's readout says so", "approximate start" in w._readout.text())
+    check("an approximate track's Start column carries the ~ marker", _detail_cell(w, "camera", 2).startswith("~"))
 
     # -- TODO 73bf5ee: static bar previews, by type -------------------------
     # Audio waveform: a real small WAV with known silence/tone content.

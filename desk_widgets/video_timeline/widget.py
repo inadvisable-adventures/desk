@@ -14,11 +14,13 @@ updated spec, given live via a recorded voice note
 > be able to see at any given point what is showing in each of the
 > things. And we want to be able to zoom and pan on the timeline.
 
-No preview/playback here -- deferred, not dropped (nothing plays, no
-`QVideoSink`/`QAudioOutput` anywhere). Click the timeline (a plain
-click, not a pan-drag) to query what's active at a point in time; a
-label names it. No slicing/moving (TODO `aa42619`) and no compositing
-DSL (TODO `5e747da`) here either.
+Click the timeline (a plain click, not a pan-drag) to query what's
+active at a point in time; a metadata table below names it, one row
+per kind, side by side with an embedded media viewer -- select a
+file-kind row to play it right there (TODO `a28aa17`, revising the
+clickable-file-link version TODO `73bf5ee` added, which didn't surface
+a preview for the user live). No slicing/moving (TODO `aa42619`) and
+no compositing DSL (TODO `5e747da`) here either.
 """
 import os
 
@@ -30,7 +32,6 @@ import os
 # -backend close hang). Idempotent (`setdefault`).
 os.environ.setdefault("QT_MEDIA_BACKEND", "darwin")
 
-import html  # noqa: E402
 import logging  # noqa: E402
 import struct  # noqa: E402
 import wave  # noqa: E402
@@ -39,8 +40,20 @@ from pathlib import Path  # noqa: E402
 
 from PyQt6.QtCore import QRectF, QSizeF, Qt, QTimer, QUrl, pyqtSignal  # noqa: E402
 from PyQt6.QtGui import QColor, QFontMetrics, QImage, QPainter  # noqa: E402
-from PyQt6.QtMultimedia import QMediaPlayer  # noqa: E402
-from PyQt6.QtWidgets import QHBoxLayout, QInputDialog, QLabel, QPushButton, QVBoxLayout, QWidget  # noqa: E402
+from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink  # noqa: E402
+from PyQt6.QtWidgets import (  # noqa: E402
+    QAbstractItemView,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QPushButton,
+    QSlider,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
 from desk import media_metadata, recording_catalog, transcript_pool, video_sessions  # noqa: E402
 from desk.geometry import fit_rect  # noqa: E402
@@ -649,6 +662,173 @@ class _TimelineRuler(QWidget):
         event.accept()
 
 
+class _VideoSurface(QWidget):
+    """Paints video frames itself via `QPainter`, instead of
+    `QVideoWidget` -- same reasoning (and the same code) as
+    `desk_widgets/video_player/widget.py`'s own `_VideoSurface`:
+    `QVideoWidget` renders through its own native/windowed video
+    -output surface, which doesn't composite correctly once embedded in
+    the canvas's own `QGraphicsProxyWidget` (confirmed directly there:
+    audio played but no video frame ever appeared). Duplicated rather
+    than imported -- see `desk_widgets/video_preview/widget.py`'s own
+    module docstring for why that's the established shape here (each
+    widget.py is loaded standalone via `importlib.util.spec_from_file_
+    location`, not a normal package import)."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self.sink = QVideoSink(self)
+        self.sink.videoFrameChanged.connect(self._on_frame)
+        self._image = QImage()
+
+    def _on_frame(self, frame) -> None:
+        image = frame.toImage()
+        if not image.isNull():
+            self._image = image
+            self.update()
+
+    def clear(self) -> None:
+        self._image = QImage()
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), Qt.GlobalColor.black)
+        if self._image.isNull():
+            return
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        target = fit_rect(QSizeF(self._image.size()), QSizeF(self.size()))
+        painter.drawImage(target, self._image)
+
+
+class _DetailMediaViewer(QWidget):
+    """Plays whichever file-kind recording is currently selected in the
+    detail table beside it (TODO `a28aa17`) -- replaces the old
+    "click a link, open a separate `video_player` instance" hand-off
+    (TODO `73bf5ee`), which didn't surface a preview for the user live.
+    Same safe-embedding posture as `video_player`'s own real player:
+    `QVideoSink` + `_VideoSurface` (never `QVideoWidget`), and an
+    explicit `player.stop()` in a captured-resources `destroyed`
+    handler that never touches `self` -- the same already-documented
+    FFmpeg-backend close-hang guard this module's own duration-probing
+    players above already use. A deliberately smaller, duplicated copy
+    of `video_player`'s own player (no Open button, no file-watcher
+    auto-reload, no "resume playing across a file swap") -- this is an
+    ad hoc inspector next to the metadata table, not a general-purpose
+    player; see `_VideoSurface`'s own docstring for why duplicating
+    rather than importing is this project's established shape.
+    Loads a newly-selected file paused, matching how the old
+    link-click hand-off never autoplayed either -- picking a different
+    row to glance at shouldn't start audio playing out of nowhere."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._surface = _VideoSurface()
+        self._player = QMediaPlayer(self)
+        self._audio_output = QAudioOutput(self)
+        self._player.setVideoSink(self._surface.sink)
+        self._player.setAudioOutput(self._audio_output)
+        self._player.positionChanged.connect(self._on_position_changed)
+        self._player.durationChanged.connect(self._on_duration_changed)
+        self._player.playbackStateChanged.connect(self._on_playback_state_changed)
+        self._player.errorOccurred.connect(self._on_error)
+        self._slider_being_dragged = False
+
+        self._name_label = QLabel("Select a row to view its recording.")
+        self._name_label.setWordWrap(True)
+        self._name_label.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+
+        self._play_button = QPushButton("Play")
+        self._play_button.setEnabled(False)
+        self._play_button.clicked.connect(self._toggle_play)
+
+        self._slider = QSlider(Qt.Orientation.Horizontal)
+        self._slider.setRange(0, 0)
+        self._slider.setEnabled(False)
+        self._slider.sliderPressed.connect(self._on_slider_pressed)
+        self._slider.sliderReleased.connect(self._on_slider_released)
+
+        self._time_label = QLabel("0:00 / 0:00")
+        self._time_label.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+
+        transport = QHBoxLayout()
+        transport.addWidget(self._play_button)
+        transport.addWidget(self._slider, 1)
+        transport.addWidget(self._time_label)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._name_label)
+        layout.addWidget(self._surface, 1)
+        layout.addLayout(transport)
+
+        # Capture resources, not self -- same defensive posture as the
+        # duration-probing players above and video_player's own
+        # teardown (a confirmed FFmpeg-backend close hang).
+        player, surface = self._player, self._surface
+
+        def _teardown() -> None:
+            surface.sink.videoFrameChanged.disconnect()
+            player.stop()
+
+        self.destroyed.connect(_teardown)
+
+    def set_file(self, path: Path, label: str) -> None:
+        if not path.is_file():
+            self.clear(f"`{label}` no longer exists.")
+            return
+        self._player.stop()
+        self._surface.clear()
+        self._player.setSource(QUrl.fromLocalFile(str(path)))
+        self._name_label.setText(label)
+        self._play_button.setEnabled(True)
+        self._slider.setEnabled(True)
+
+    def clear(self, message: str = "Select a row to view its recording.") -> None:
+        self._player.stop()
+        self._player.setSource(QUrl())
+        self._surface.clear()
+        self._name_label.setText(message)
+        self._play_button.setEnabled(False)
+        self._slider.setEnabled(False)
+        self._slider.setRange(0, 0)
+        self._time_label.setText("0:00 / 0:00")
+
+    def _toggle_play(self) -> None:
+        if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._player.pause()
+        else:
+            self._player.play()
+
+    def _on_playback_state_changed(self, state: QMediaPlayer.PlaybackState) -> None:
+        self._play_button.setText("Pause" if state == QMediaPlayer.PlaybackState.PlayingState else "Play")
+
+    def _on_duration_changed(self, duration_ms: int) -> None:
+        self._slider.setRange(0, duration_ms)
+        self._update_time_label()
+
+    def _on_position_changed(self, position_ms: int) -> None:
+        if not self._slider_being_dragged:
+            self._slider.setValue(position_ms)
+        self._update_time_label()
+
+    def _update_time_label(self) -> None:
+        self._time_label.setText(f"{_format_duration(self._player.position())} / {_format_duration(self._player.duration())}")
+
+    def _on_slider_pressed(self) -> None:
+        self._slider_being_dragged = True
+
+    def _on_slider_released(self) -> None:
+        self._slider_being_dragged = False
+        self._player.setPosition(self._slider.value())
+
+    def _on_error(self, error: QMediaPlayer.Error, error_string: str) -> None:
+        if error != QMediaPlayer.Error.NoError:
+            logger.error("Video Timeline detail viewer playback error: %s", error_string)
+            self._name_label.setText(f"Playback error: {error_string}")
+
+
 class VideoTimelineWidget(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -740,23 +920,50 @@ class VideoTimelineWidget(QWidget):
         self._legend.setWordWrap(True)
         self._legend.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
 
-        self._readout = QLabel("Click the timeline to see what's active at a point in time.")
-        self._readout.setWordWrap(True)
-        self._readout.setTextFormat(Qt.TextFormat.RichText)
-        # LinksAccessibleByMouse, not NoTextInteraction: makes a link
-        # clickable without making the surrounding plain text
-        # selectable, keeping CLAUDE.md's "labels aren't selectable"
-        # rule for everything here except the link itself.
-        self._readout.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
-        self._readout.linkActivated.connect(self._on_readout_link)
+        # Caption above the table: either the "click to query"
+        # instruction, or the queried timestamp once one exists.
+        self._query_caption = QLabel("Click the timeline to see what's active at a point in time.")
+        self._query_caption.setWordWrap(True)
+        self._query_caption.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+
+        # Metadata table (left half) + embedded media viewer (right
+        # half) -- replaces the old plain-text readout and its
+        # clickable file link (TODO `73bf5ee`), which didn't surface a
+        # preview for the user live. Selecting a row is now the only
+        # way to open a recording; see _on_detail_row_selected.
+        self._detail_table = QTableWidget(0, 4)
+        self._detail_table.setHorizontalHeaderLabels(["Kind", "Details", "Start", "Duration"])
+        self._detail_table.verticalHeader().setVisible(False)
+        self._detail_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._detail_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._detail_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        header = self._detail_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self._detail_table.itemSelectionChanged.connect(self._on_detail_row_selected)
+        self._detail_table.setMinimumHeight(180)
+        # Parallel to the table's own rows: (kind, path or None) --
+        # path is None for a transcript row (no file) or a "(none)"
+        # row (nothing active for that kind at the queried point).
+        self._detail_paths: list[tuple[str, Path | None]] = []
+
+        self._viewer = _DetailMediaViewer()
+        self._viewer.setMinimumHeight(180)
+
+        detail_row = QHBoxLayout()
+        detail_row.addWidget(self._detail_table, 1)
+        detail_row.addWidget(self._viewer, 1)
 
         layout = QVBoxLayout(self)
         layout.addWidget(self._banner)
         layout.addLayout(toolbar)
         layout.addLayout(session_row)
-        layout.addWidget(self._ruler, 1)
+        layout.addWidget(self._ruler, 2)
         layout.addWidget(self._legend)
-        layout.addWidget(self._readout)
+        layout.addWidget(self._query_caption)
+        layout.addLayout(detail_row, 1)
 
         # Capture resources, not self -- same defensive posture as
         # every other QMediaPlayer-owning widget here (a confirmed
@@ -817,7 +1024,7 @@ class VideoTimelineWidget(QWidget):
             self._banner.setText("No recordings yet — use the Recorder widget to make one.")
         elif active_session is not None and not any(tracks.values()):
             self._banner.setText(f'No recordings overlap session "{active_session.name}".')
-        self._update_readout()
+        self._update_detail_panel()
 
     def _find_session(self, session_id: str | None) -> "video_sessions.Session | None":
         if session_id is None:
@@ -917,7 +1124,7 @@ class VideoTimelineWidget(QWidget):
         track.end_ms = track.start_ms + duration_ms
         _store_duration_ms(track.entry, duration_ms)
         self._ruler.set_tracks(self._tracks)
-        self._update_readout()
+        self._update_detail_panel()
 
     def _on_player_error(self, key: tuple, name: str, error, message: str) -> None:
         if error != QMediaPlayer.Error.NoError:
@@ -1100,53 +1307,86 @@ class VideoTimelineWidget(QWidget):
     def _on_query(self, ms: int) -> None:
         self._query_ms = ms
         self._ruler.set_query(ms)
-        self._update_readout()
+        self._update_detail_panel()
 
-    def _update_readout(self) -> None:
+    def _row_for_kind(self, kind: str, ms: int) -> tuple[str, str, str, str, Path | None]:
+        """(kind, details, start_text, duration_text, path) for
+        whichever of `kind`'s tracks is active at `ms` -- `path` is the
+        file to hand to `_DetailMediaViewer` on selection, `None` for a
+        transcript row (no file) or when nothing of this kind is
+        active. The Start column reuses the ruler's own `~` convention
+        for an approximate start (TODO `73bf5ee`'s legend, directly
+        above this table, already explains it) instead of repeating
+        "approximate" in prose the way the old readout did."""
+        for track in self._tracks.get(kind, ()):
+            if kind == "transcript":
+                segment = segment_covering(track.segments, ms)
+                if segment is not None:
+                    duration = _format_duration(segment.end_ms - segment.start_ms)
+                    start_text = format_time_iso(segment.start_ms)[11:19]
+                    return kind, segment.text, start_text, duration, None
+            elif track.end_ms is not None and track.start_ms <= ms <= track.end_ms:
+                duration = _format_duration(track.end_ms - track.start_ms)
+                approx = "~" if not track.is_exact else ""
+                start_text = approx + format_time_iso(track.start_ms)[11:19]
+                return kind, track.entry.name, start_text, duration, track.entry.path
+        return kind, "(none)", "", "", None
+
+    def _update_detail_panel(self) -> None:
         if self._query_ms is None:
-            self._readout.setText("Click the timeline to see what's active at a point in time.")
+            self._query_caption.setText("Click the timeline to see what's active at a point in time.")
+            self._set_detail_rows([])
             return
         ms = self._query_ms
-        parts = []
-        for kind in TRACK_KINDS:
-            text = "(none)"
-            for track in self._tracks.get(kind, ()):
-                if kind == "transcript":
-                    segment = segment_covering(track.segments, ms)
-                    if segment is not None:
-                        text = f'"{html.escape(segment.text)}"'
-                        break
-                elif track.end_ms is not None and track.start_ms <= ms <= track.end_ms:
-                    duration = _format_duration(track.end_ms - track.start_ms)
-                    approx = ", approximate start" if not track.is_exact else ""
-                    name = html.escape(track.entry.name)
-                    if track.entry.path is not None:
-                        href = QUrl.fromLocalFile(str(track.entry.path)).toString()
-                        name = f'<a href="{html.escape(href)}">{name}</a>'
-                    text = f"{name} ({duration}{approx})"
-                    break
-            parts.append(f"{html.escape(TRACK_LABELS[kind])}: {text}")
-        when = html.escape(format_time_iso(ms)[:19].replace("T", " "))
-        self._readout.setText(f"At {when} — " + "   ".join(parts))
+        rows = [self._row_for_kind(kind, ms) for kind in TRACK_KINDS]
+        when = format_time_iso(ms)[:19].replace("T", " ")
+        self._query_caption.setText(f"At {when}:")
+        self._set_detail_rows(rows)
 
-    def _on_readout_link(self, href: str) -> None:
-        """Opens a clicked file-kind recording in a preview widget
-        (decision 4): `current_context.get_centered_widget_opener()`
-        already exists for exactly this ("places widget_id centered in
-        the view, path passed through to the new instance's own
-        set_file") -- no new DeskWindow/current_context hook needed.
-        `video_player` plays screen/camera video *and* audio-only
-        files fine (its own set_file has no kind restriction; only its
-        Open file-picker's own filter is video-only). A silent no-op
-        with no opener registered (e.g. headless) -- same posture the
-        Scratch widget's own "Send to agent" button already uses."""
-        path_str = QUrl(href).toLocalFile()
-        if not path_str:
+    def _set_detail_rows(self, rows: list[tuple[str, str, str, str, "Path | None"]]) -> None:
+        """Rebuilds the table from `rows` (see `_row_for_kind`), fixed
+        kind-to-row-index order (`TRACK_KINDS`). Preserves whatever row
+        was selected across the rebuild -- without this, every routine
+        10s `refresh()` (or a probe resolving a duration) would reset
+        `currentRow()` to -1 and silently clear the viewer out from
+        under anyone mid-playback, since "same index" already means
+        "same kind" across rebuilds. `blockSignals` so restoring the
+        selection doesn't re-fire `_on_detail_row_selected` (nothing
+        about the already-loaded file needs to change just because the
+        metadata text around it refreshed)."""
+        previous_row = self._detail_table.currentRow()
+        self._detail_table.blockSignals(True)
+        self._detail_table.setRowCount(len(rows))
+        self._detail_paths = []
+        for row, (kind, details, start_text, duration_text, path) in enumerate(rows):
+            for col, text in enumerate((TRACK_LABELS[kind], details, start_text, duration_text)):
+                item = QTableWidgetItem(text)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self._detail_table.setItem(row, col, item)
+            self._detail_paths.append((kind, path))
+        if rows and 0 <= previous_row < len(rows):
+            self._detail_table.setCurrentCell(previous_row, 0)
+        self._detail_table.blockSignals(False)
+        if not rows:
+            self._viewer.clear()
+
+    def _on_detail_row_selected(self) -> None:
+        """Selecting a row is now the only way to open a recording
+        (TODO `a28aa17`, replacing the old clickable-file-link hand-off
+        to a separate `video_player` instance, which didn't surface a
+        preview for the user live) -- loads the row's file straight
+        into the embedded viewer beside the table. A transcript row or
+        a "(none)" row (both carry `path is None`) clears the viewer
+        with an explanatory message instead of silently doing
+        nothing."""
+        row = self._detail_table.currentRow()
+        if row < 0 or row >= len(self._detail_paths):
             return
-        opener = current_context.get_centered_widget_opener()
-        if opener is None:
-            return
-        opener("video_player", Path(path_str))
+        kind, path = self._detail_paths[row]
+        if path is not None:
+            self._viewer.set_file(path, self._detail_table.item(row, 1).text())
+        else:
+            self._viewer.clear(f"No media file for {TRACK_LABELS[kind]} at this time.")
 
     # -- widget-local storage: persist the view window, not any pick
     # (there isn't one anymore) -- restored after this widget's own

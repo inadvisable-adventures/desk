@@ -6,16 +6,42 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
-a28aa17. Video timeline widget: the readout's clickable file link (TODO `73bf5ee`)
+a28aa17. COMPLETED: Video timeline widget: the readout's clickable file link (TODO `73bf5ee`)
    didn't surface a preview for the user live. Replace it with a taller
    bottom area split in half -- a metadata table (left) of what's active
    per kind at the queried point, and an embedded media viewer (right)
    that plays whichever file-kind row is selected, instead of handing
    off to a separate `video_player` instance. Requested directly by the
-   user. Prioritized to the top. Needs a plan before implementing -- see
-   plans/video-timeline-widget-detail-panel.md.
+   user. Prioritized to the top.
 
-   [planned: video-timeline-widget-detail-panel.md]
+   [planned: video-timeline-widget-detail-panel.md (COMPLETED)]
+
+   COMPLETED 2026-11-24: `desk_widgets/video_timeline/widget.py` gained
+   `_VideoSurface`/`_DetailMediaViewer` (a trimmed, duplicated copy of
+   `video_player`'s own safe-embedding playback pattern -- `QVideoSink`
+   + manual `QPainter` paint, captured-resources teardown) and a
+   `QTableWidget` (`Kind | Details | Start | Duration`, one row per
+   `TRACK_KINDS`) replacing the old `_readout` label. Selecting a row
+   loads its file into the viewer paused; a transcript/`(none)` row
+   clears it with a message instead. Selection survives the periodic
+   `refresh()` table rebuild (kind-to-row-index is fixed, so the same
+   index is restored after rebuilding, signals blocked so it doesn't
+   re-trigger a reload). Layout stretch: ruler `2`, the table+viewer
+   row `1`, each with a 180px minimum, in place of the old two
+   non-stretching `QLabel`s.
+   Tests: `verify_video_timeline_widget.py`'s link-click checks
+   rewritten against the table/viewer (row selection calling into the
+   viewer, a transcript/`(none)` row clearing it, selection surviving a
+   `refresh()`, the Start column's `~` marker) -- 101 checks, up from
+   95, all passing. Full `tests/verify/` suite (272 scripts) re-run
+   clean.
+   **Live verification did not complete.** The already-placed instance
+   (`28c96d12`) picked up the edit as `[STALE]`, but accepting that
+   rebuild is a canvas click only the user can make -- no MCP tool
+   exposes it. Headless verification (above) is real but doesn't
+   confirm the half/half layout, selection highlighting, or playback
+   actually look/work right on screen; told the user to click
+   `[STALE]` so they can confirm live.
 
 c8a362c. COMPLETED: Generic media metadata service. Every media file may have a `<name>.deskmetadata` JSON sidecar
    (`{filename, filesize, tags}`), placed next to the file when that location is writable with room to

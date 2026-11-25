@@ -1,4 +1,15 @@
-# Video timeline widget: metadata table + embedded media viewer (TODO `a28aa17`)
+# Video timeline widget: metadata table + embedded media viewer (TODO `a28aa17`) -- COMPLETED, but see Status
+
+## Status
+
+Implemented and headless-verified: `verify_video_timeline_widget.py`
+grew from 95 to 101 checks (table/viewer behavior replacing the old
+link-click checks), full `tests/verify/` suite (272 scripts) re-run
+clean. **Live verification did not complete** -- the already-placed
+instance (`28c96d12`) picked up the edit as `[STALE]`, but accepting
+that rebuild is a canvas click only the user can make; no MCP tool
+exposes it. Asked the user to click `[STALE]` to confirm the half/half
+layout, row selection, and playback look/work right live.
 
 ## Summary
 
