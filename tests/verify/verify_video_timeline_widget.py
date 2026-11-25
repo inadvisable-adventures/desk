@@ -30,7 +30,7 @@ app = QApplication(sys.argv)
 
 import PyQt6.QtWidgets as qtw  # noqa: E402
 
-from desk import recording_catalog, transcript_pool, video_sessions  # noqa: E402
+from desk import media_metadata, recording_catalog, transcript_pool, video_sessions, video_thumbnail  # noqa: E402
 from desk.recorder_service import RecorderService  # noqa: E402
 from desk.shell import current_context  # noqa: E402
 from desk.widget_logs import format_time_iso  # noqa: E402
@@ -38,6 +38,21 @@ from desk.widget_logs import format_time_iso  # noqa: E402
 spec = importlib.util.spec_from_file_location("video_timeline_widget", REPO_ROOT / "desk_widgets/video_timeline/widget.py")
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+
+# Never spawn a real thumbnail-capture subprocess from this test file
+# (TODO `dd10108`): every screen/camera fixture here is a garbage-bytes
+# placeholder, not a real video, and _paint_thumbnails triggers a real
+# capture the first time ANY such bar is painted wide enough --
+# confirmed to happen incidentally throughout this file's many other
+# paintEvent() calls, not just the dedicated thumbnail tests below. A
+# real subprocess spawned that way can keep running past the widget
+# that requested it and crash later trying to touch an
+# already-destroyed _TimelineRuler. _start_thumbnail_job's own real
+# behavior is exercised directly/synthetically below instead (via
+# _on_thumbnail_process_finished), so patching it out here at the class
+# level (covers every module.build() call in this file) loses no
+# coverage -- it just releases the queue slot it would have held.
+module.VideoTimelineWidget._start_thumbnail_job = lambda self, key, track: self._media_queue.release()
 
 passed = failed = 0
 
@@ -403,7 +418,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a matched file-kind recording's name appears in the Details column", _detail_cell(w, "screen", 1) == screen1.name)
 
     set_file_calls = []
-    w._viewer.set_file = lambda path, label, kind: set_file_calls.append((path, label, kind))
+    w._viewer.set_file = lambda path, label, kind, position_ms=0: set_file_calls.append((path, label, kind))
     _select_detail_row(w, "screen")
     check(
         "selecting the screen row loads its file into the embedded viewer",
@@ -626,55 +641,138 @@ with tempfile.TemporaryDirectory() as tmp:
     painter2.end()
     check("painting transcript words at both a wide and a narrow bar doesn't raise", True)
 
-    # Video thumbnail capture: a synthetic frame (no real decoding
-    # needed -- just the capture/cleanup coordination logic).
-    class _FakeFrame:
-        def __init__(self, image):
-            self._image = image
+    # -- TODO `dd10108`: _MediaJobQueue, the generic throttle shared by
+    # probing/thumbnailing/the viewer's own file opens --------------------
+    queue_calls = []
+    jq = module._MediaJobQueue(2)
+    for i in range(5):
+        jq.submit(lambda i=i: queue_calls.append(("start", i)))
+    check("only max_concurrent jobs start immediately", queue_calls == [("start", 0), ("start", 1)])
+    check("the rest wait", len(jq._pending) == 3)
+    jq.release()
+    check("releasing a slot starts the next pending job", queue_calls[-1] == ("start", 2))
+    for _ in range(4):  # drains every slot still held by jobs 1/2/3/4 (job 0's own slot was freed above)
+        jq.release()
+    check("every job eventually starts", queue_calls == [("start", i) for i in range(5)])
+    check("no pending jobs are left", jq._pending == [])
+    check("every slot is eventually freed", jq._active == 0)
+    jq.release()
+    check("releasing with nothing active doesn't go negative or raise", jq._active == 0)
 
-        def toImage(self):
-            return self._image
+    # -- desk.video_thumbnail.build_argv (pure, no subprocess) --------------
+    argv = video_thumbnail.build_argv("/usr/bin/python3", "/some/video.mp4", "/some/out", "thumb", [100, 2500, 4800])
+    check(
+        "build_argv shapes the child process's own argv",
+        argv == ["/usr/bin/python3", video_thumbnail.__file__, "/some/video.mp4", "/some/out", "thumb", "100", "2500", "4800"],
+    )
 
-    class _FakeSink:
-        def __init__(self):
-            self.disconnected = False
+    # -- desk.media_metadata.store_thumbnail/thumbnail_path (TODO `dd10108`'s
+    # own "cache thumbnails next to the metadata file" ask) ----------------
+    thumb_media = recordings_dir / "thumbnail-cache-target.mp4"
+    thumb_media.write_bytes(b"not a real video")
+    stored_path = media_metadata.store_thumbnail(thumb_media, f"{thumb_media.name}.first.thumb.png", b"PNGDATA")
+    check("store_thumbnail writes adjacent to the media file", stored_path == thumb_media.with_name(f"{thumb_media.name}.first.thumb.png"))
+    check("thumbnail_path resolves it back", media_metadata.thumbnail_path(thumb_media, f"{thumb_media.name}.first.thumb.png") == stored_path)
+    check("a never-written thumbnail name resolves to None", media_metadata.thumbnail_path(thumb_media, "nope.png") is None)
 
-        class _Signal:
-            def __init__(self, outer):
-                self._outer = outer
+    # -- _on_thumbnail_process_finished: synthetic subprocess output (no real
+    # decoding -- same "exercise the coordination logic, not real media"
+    # posture every other test in this file already takes) -----------------
+    thumb_video = recordings_dir / "thumbjob.mp4"
+    thumb_video.write_bytes(b"not a real video")
+    thumb_entry = recording_catalog.Entry("screen", thumb_video.name, 0, thumb_video, None)
+    thumb_track = module.Track(kind="screen", entry=thumb_entry, start_ms=0, is_exact=True, end_ms=5_000)
+    thumb_key = module._entry_key(thumb_entry)
+    out_dir = tempfile.mkdtemp(prefix="verify-thumb-")
+    red = QImage(4, 4, QImage.Format.Format_RGB32)
+    red.fill(0xFF0000)
+    red.save(os.path.join(out_dir, "thumb.0.png"), "PNG")  # "first" captured
+    # (index 1, "last", times out in this synthetic run -- no file written)
+    red.save(os.path.join(out_dir, "thumb.2.png"), "PNG")  # "middle" captured
+    class _FakeProcess:
+        def deleteLater(self):
+            pass
 
-            def disconnect(self):
-                self._outer.disconnected = True
+    sentinel_process = _FakeProcess()
+    w._thumbnail_processes[thumb_key] = sentinel_process
+    active_before = w._media_queue._active
+    w._media_queue._active += 1  # simulate this job having consumed a real slot
+    w._on_thumbnail_process_finished(thumb_key, thumb_track, out_dir, ["first", "last", "middle"], sentinel_process)
+    check("captured labels are stored on the track, a timed-out one is just absent", set(thumb_track.thumbnails) == {"first", "middle"})
+    check("thumbnails are scaled to the ruler row height", all(img.height() == module._RULER_ROW_PX for img in thumb_track.thumbnails.values()))
+    check("the queue slot was released", w._media_queue._active == active_before)
+    check("the process entry was cleaned up", thumb_key not in w._thumbnail_processes)
+    check("the subprocess's own temp out_dir was removed", not Path(out_dir).exists())
+    stored_tag = media_metadata.get_tag(thumb_video, "video")
+    check(
+        "the metadata tag now references the captured thumbnails by filename",
+        isinstance(stored_tag, dict) and set(stored_tag.get("thumbnails", {})) == {"first", "middle"},
+    )
 
-        @property
-        def videoFrameChanged(self):
-            return _FakeSink._Signal(self)
+    # Calling finished again for the same (already-handled) key is a no-op,
+    # same "already torn down" guard the old duration-probe code already had.
+    w._on_thumbnail_process_finished(thumb_key, thumb_track, out_dir, ["first", "last", "middle"], sentinel_process)
+    check("a second finish for the same key is a no-op (no double-release)", w._media_queue._active == active_before)
 
-    class _FakePlayer:
-        def __init__(self):
-            self.paused = False
+    # A fresh Track for the same (now-cached) file loads from the metadata
+    # tag directly -- no subprocess, no queue slot consumed.
+    thumb_track2 = module.Track(kind="screen", entry=thumb_entry, start_ms=0, is_exact=True, end_ms=5_000)
+    pending_before = len(w._media_queue._pending)
+    w._on_thumbnail_requested(thumb_track2)
+    check(
+        "a cache hit loads thumbnails directly, without touching the queue",
+        set(thumb_track2.thumbnails) == {"first", "middle"} and len(w._media_queue._pending) == pending_before,
+    )
 
-        def pause(self):
-            self.paused = True
+    # -- ruler layout: which labels show, and in what order, as a bar
+    # widens (TODO `dd10108`'s own "first ... plus optional last ...
+    # plus optional middle" priority) --------------------------------------
+    layout_track = module.Track(kind="screen", entry=thumb_entry, start_ms=0, is_exact=True, end_ms=5_000)
+    layout_track.thumbnails = {"first": red, "middle": red, "last": red}
+    # Already "requested" -- this is testing layout only; without this,
+    # painting a wide-enough bar below would re-trigger a request that
+    # (since thumb_entry's own path now has cached thumbnails from the
+    # _on_thumbnail_process_finished test above) overwrites thumbnails
+    # with that 2-label cached set, losing "last" and breaking this
+    # section's own 3-label assumptions.
+    layout_track.thumbnails_requested = True
+    pix3 = QPixmap(400, module._RULER_ROW_PX)
+    painter3 = QPainter(pix3)
+    drawn = []
+    real_draw_image = painter3.drawImage
 
-    thumb_track = module.Track(kind="screen", entry=screen1_track.entry, start_ms=0, is_exact=True)
-    fake_sink, fake_player = _FakeSink(), _FakePlayer()
-    still_tracked_key = ("screen", "still-tracked", None)
-    w._duration_players[still_tracked_key] = fake_player
-    real_image = QImage(4, 4, QImage.Format.Format_RGB32)
-    real_image.fill(0xFF0000)
-    w._on_thumbnail_frame(still_tracked_key, thumb_track, _FakeFrame(real_image), fake_sink, fake_player)
-    check("a captured frame sets the track's thumbnail", thumb_track.thumbnail is not None)
-    check("capturing a thumbnail pauses the still-tracked player", fake_player.paused is True)
-    check("capturing a thumbnail disconnects the sink", fake_sink.disconnected is True)
-    del w._duration_players[still_tracked_key]
+    def _spy_draw_image(rect, image, *a, **kw):
+        drawn.append(rect.x())
+        return real_draw_image(rect, image, *a, **kw)
 
-    already_gone_key = ("screen", "already-gone", None)
-    thumb_track2 = module.Track(kind="screen", entry=screen1_track.entry, start_ms=0, is_exact=True)
-    fake_sink2, fake_player2 = _FakeSink(), _FakePlayer()
-    w._on_thumbnail_frame(already_gone_key, thumb_track2, _FakeFrame(real_image), fake_sink2, fake_player2)
-    check("the thumbnail is still captured even if the player was already torn down", thumb_track2.thumbnail is not None)
-    check("an already-torn-down player is never touched", fake_player2.paused is False and fake_sink2.disconnected is False)
+    painter3.drawImage = _spy_draw_image
+    too_narrow = QRectF(0, 0, module._PREVIEW_MIN_WIDTH_PX - 5, module._RULER_ROW_PX)
+    drawn.clear()
+    w._ruler._paint_thumbnails(painter3, too_narrow, layout_track)
+    check("a bar too narrow for even one thumbnail draws none", drawn == [])
+    one_fits = QRectF(0, 0, module._PREVIEW_MIN_WIDTH_PX + 5, module._RULER_ROW_PX)
+    drawn.clear()
+    w._ruler._paint_thumbnails(painter3, one_fits, layout_track)
+    check("only enough room for one draws just the first frame", len(drawn) == 1)
+    two_fit = QRectF(0, 0, module._PREVIEW_MIN_WIDTH_PX * 2 + 5, module._RULER_ROW_PX)
+    drawn.clear()
+    w._ruler._paint_thumbnails(painter3, two_fit, layout_track)
+    check("room for two draws first and last, not middle (priority order)", len(drawn) == 2)
+    three_fit = QRectF(0, 0, module._PREVIEW_MIN_WIDTH_PX * 3 + 5, module._RULER_ROW_PX)
+    drawn.clear()
+    w._ruler._paint_thumbnails(painter3, three_fit, layout_track)
+    check(
+        "room for all three draws first, middle, last left-to-right in chronological order",
+        len(drawn) == 3 and drawn == sorted(drawn),
+    )
+    painter3.end()
+
+    no_thumbs_track = module.Track(kind="screen", entry=thumb_entry, start_ms=0, is_exact=True, end_ms=5_000)
+    pix4 = QPixmap(400, module._RULER_ROW_PX)
+    painter4 = QPainter(pix4)
+    w._ruler._paint_thumbnails(painter4, three_fit, no_thumbs_track)
+    check("painting a never-requested track's thumbnails requests them and marks it tried", no_thumbs_track.thumbnails_requested is True)
+    painter4.end()
 
     w.close()
     w2.close()
@@ -871,7 +969,7 @@ with tempfile.TemporaryDirectory() as d:
     for i in range(40):
         w._build_file_track(_E(i), ("audio", f"x{i}.wav", None))
     check("probe players are capped at _MAX_CONCURRENT_PROBES", len(w._duration_players) <= module._MAX_CONCURRENT_PROBES)
-    check("the rest wait in a queue", len(w._pending_probes) >= 40 - module._MAX_CONCURRENT_PROBES)
+    check("the rest wait in the shared media-job queue", len(w._media_queue._pending) >= 40 - module._MAX_CONCURRENT_PROBES)
     first = next(iter(w._duration_players))
     w._on_duration_known(first, w._cache.get(first) or module.Track(kind="audio", entry=_E(0), start_ms=0, is_exact=False), 1000)
     check("a finished probe frees a slot for a queued one", len(w._duration_players) == module._MAX_CONCURRENT_PROBES and first not in w._duration_players)

@@ -33,10 +33,13 @@ import os
 os.environ.setdefault("QT_MEDIA_BACKEND", "darwin")
 
 import logging  # noqa: E402
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from PyQt6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, QUrl, pyqtSignal  # noqa: E402
+from PyQt6.QtCore import QPointF, QProcess, QRectF, QSizeF, Qt, QTimer, QUrl, pyqtSignal  # noqa: E402
 from PyQt6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPen, QTextCursor  # noqa: E402
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink  # noqa: E402
 from PyQt6.QtWidgets import (  # noqa: E402
@@ -56,7 +59,7 @@ from PyQt6.QtWidgets import (  # noqa: E402
     QWidget,
 )
 
-from desk import audio_waveform, media_metadata, recording_catalog, transcript_pool, video_sessions  # noqa: E402
+from desk import audio_waveform, media_metadata, recording_catalog, transcript_pool, video_sessions, video_thumbnail  # noqa: E402
 from desk.geometry import fit_rect  # noqa: E402
 from desk.recorder_service import RecorderError, RecorderService  # noqa: E402
 from desk.shell import current_context  # noqa: E402
@@ -202,7 +205,21 @@ class Track:
     # itself already the cache (see VideoTimelineWidget._cache),
     # reused across refresh() calls, so a field on it persists exactly
     # as long as it should.
-    thumbnail: QImage | None = None  # screen/camera only: first decoded frame
+    # screen/camera only (TODO `dd10108`): up to 3 real decoded frames,
+    # keyed "first"/"middle"/"last" (whichever a real capture
+    # subprocess actually produced -- fewer than 3 is not an error,
+    # see desk.video_thumbnail's own docstring), already scaled to
+    # _RULER_ROW_PX. A dict, not a positional tuple/list: which labels
+    # are present can vary (e.g. "first" and "last" but no "middle"),
+    # and painting needs to know *which* ones they are, not just how
+    # many, to lay them out chronologically. `thumbnails_requested`
+    # distinguishes "not yet tried" from "tried" (even if it came back
+    # empty), same shape `waveform_computed` already uses below -- a
+    # capture is an async subprocess, so this can't just check "is
+    # thumbnails empty" the way the old single-synchronous-frame field
+    # could.
+    thumbnails: dict = field(default_factory=dict)
+    thumbnails_requested: bool = False
     waveform: list[float] | None = None  # audio only: peak-per-bucket, None until computed
     waveform_computed: bool = False  # distinguishes "not yet tried" from "tried, file didn't parse"
 
@@ -322,8 +339,55 @@ def _nice_tick_interval_ms(view_span_ms: int) -> int:
 _compute_waveform_peaks = audio_waveform.compute_peaks
 
 
-_MAX_CONCURRENT_PROBES = 4
+# Shared across every kind of QMediaPlayer-opening work this widget
+# does -- duration probing, thumbnail-capture subprocesses, and the
+# embedded viewer's own file opens (TODO `dd10108`) -- not just
+# probing, since opening ~30 QMediaPlayers at once deadlocks the whole
+# app inside AVFoundation regardless of *why* each one was opened (see
+# _MediaJobQueue's own docstring). Kept under the old name too (an
+# alias) since this file's own verify script still refers to it.
+_MAX_CONCURRENT_MEDIA_JOBS = 4
+_MAX_CONCURRENT_PROBES = _MAX_CONCURRENT_MEDIA_JOBS
 _PROBE_TIMEOUT_MS = 8000
+_THUMBNAIL_TIMEOUT_MS = 25_000  # generous: a real capture subprocess seeks to up to 3 points in a real file
+_VIEWER_LOAD_TIMEOUT_MS = 10_000
+
+
+class _MediaJobQueue:
+    """Throttles concurrent QMediaPlayer-opening work to at most
+    `max_concurrent` at a time (TODO `dd10108`) -- generalizes the
+    duration-probing queue TODO `9493c8d`/`73bf5ee` already needed
+    (opening ~30 `QMediaPlayer`s at once deadlocks the whole app inside
+    AVFoundation, confirmed and documented in `LEARNINGS.md`) to also
+    cover thumbnail-capture subprocesses and the embedded viewer's own
+    file opens, since all three ultimately draw on the same underlying
+    resource regardless of which one asked for it.
+
+    A "job" is just a zero-argument callable that starts the real
+    work; this queue has no idea what a job *is*, only how many may be
+    in flight at once. Whatever started a job is responsible for
+    calling `release()` itself once that job is actually finished --
+    success, failure, or its own timeout -- there's no way for this
+    queue to know that on its own."""
+
+    def __init__(self, max_concurrent: int) -> None:
+        self._max_concurrent = max_concurrent
+        self._active = 0
+        self._pending: list = []
+
+    def submit(self, start) -> None:
+        self._pending.append(start)
+        self._pump()
+
+    def release(self) -> None:
+        self._active = max(0, self._active - 1)
+        self._pump()
+
+    def _pump(self) -> None:
+        while self._pending and self._active < self._max_concurrent:
+            start = self._pending.pop(0)
+            self._active += 1
+            start()
 
 
 class _TimelineRuler(QWidget):
@@ -354,6 +418,15 @@ class _TimelineRuler(QWidget):
     # the way _SAFE_PX's OverflowError-raising call sites at least do.
     # `object` passes the real Python int through unboxed/untouched.
     query_requested = pyqtSignal(object)
+    # Fires at most once per Track (thumbnails_requested guards it --
+    # see Track's own docstring) the first time a screen/camera bar is
+    # painted wide enough to show at least one thumbnail (TODO
+    # `dd10108`). Capturing a real frame needs a subprocess -- nothing
+    # this ruler can do from inside paintEvent -- so it just asks
+    # VideoTimelineWidget to kick that off and repaints later
+    # (track.thumbnails gets filled in, then `self.update()`) once it's
+    # actually ready.
+    thumbnail_requested = pyqtSignal(object)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -543,10 +616,8 @@ class _TimelineRuler(QWidget):
                     painter.fillRect(bar, color)
                     if kind == "audio":
                         self._paint_waveform(painter, bar, track)
-                    elif track.thumbnail is not None and bar.width() >= _PREVIEW_MIN_WIDTH_PX:
-                        target = fit_rect(QSizeF(track.thumbnail.size()), bar.size())
-                        target.moveCenter(bar.center())
-                        painter.drawImage(target, track.thumbnail)
+                    elif kind in ("screen", "camera"):
+                        self._paint_thumbnails(painter, bar, track)
                 else:
                     x0 = self.ms_to_x(track.start_ms)
                     painter.setPen(color)
@@ -589,6 +660,43 @@ class _TimelineRuler(QWidget):
             x = bar.left() + i * bucket_width
             h = max(1.0, peak * half_height)
             painter.drawLine(int(x), int(mid_y - h), int(x), int(mid_y + h))
+
+    def _paint_thumbnails(self, painter: QPainter, bar: QRectF, track: Track) -> None:
+        """First/middle/last real decoded frames (TODO `dd10108`,
+        reviving what TODO `73bf5ee` had to ship without -- see
+        Track.thumbnails's own docstring), each in its own equal-width
+        slot across the bar, however many of the up-to-3 captured
+        frames actually fit at `_PREVIEW_MIN_WIDTH_PX` each; 0 shown
+        (not an error) for a bar too narrow for even one, or before a
+        capture (`thumbnail_requested`, fired once per track) has come
+        back with anything. When the bar can't fit every captured
+        frame, "first" wins over "last" wins over "middle" -- the
+        nesting in the user's own spec ("first frame ... plus optional
+        last frame ... plus optional middle frame") reads as that
+        priority order -- but whichever ones are chosen always lay out
+        left-to-right in chronological order."""
+        if track.entry.path is None:
+            return
+        if not track.thumbnails_requested and bar.width() >= _PREVIEW_MIN_WIDTH_PX:
+            track.thumbnails_requested = True
+            self.thumbnail_requested.emit(track)
+        if not track.thumbnails:
+            return
+        max_fit = max(0, int(bar.width() // _PREVIEW_MIN_WIDTH_PX))
+        if max_fit <= 0:
+            return
+        priority = [label for label in ("first", "last", "middle") if label in track.thumbnails]
+        chosen = set(priority[:max_fit])
+        labels = [label for label in ("first", "middle", "last") if label in chosen]
+        if not labels:
+            return
+        slot_width = bar.width() / len(labels)
+        for i, label in enumerate(labels):
+            slot = QRectF(bar.left() + i * slot_width, bar.top(), slot_width, bar.height())
+            image = track.thumbnails[label]
+            target = fit_rect(QSizeF(image.size()), slot.size())
+            target.moveCenter(slot.center())
+            painter.drawImage(target, image)
 
     def _paint_transcript_words(self, painter: QPainter, bar: QRectF, text: str) -> None:
         if bar.width() < _PREVIEW_MIN_WIDTH_PX:
@@ -911,6 +1019,13 @@ class _DetailMediaViewer(QWidget):
     # own entry on this, and _TimelineRuler.query_requested's identical
     # pyqtSignal(object) fix for the exact same reason.
     playhead_time_requested = pyqtSignal(object)
+    # Fires once a file open started by set_file() is actually done --
+    # loaded, errored, or given up on via timeout (TODO `dd10108`) --
+    # so VideoTimelineWidget knows to release this open's own slot in
+    # its shared media-job queue. Not fired by seek_to()/highlight_at()
+    # (a reseek, not an open) or by clear()/set_transcript() on their
+    # own (nothing there ever held a queue slot in the first place).
+    load_finished = pyqtSignal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -921,10 +1036,18 @@ class _DetailMediaViewer(QWidget):
         self._transcript_view.setReadOnly(True)  # content, not a label: selectable so it can be copied
         self._transcript_view.position_clicked.connect(self._on_transcript_clicked)
         self._tokens: list[_TranscriptToken] = []
+        # A placeholder page (TODO `dd10108`): shown by `show_loading`
+        # while a file-open job sits in VideoTimelineWidget's own
+        # shared media-job queue waiting for a free slot, before
+        # set_file() is even called.
+        self._loading_label = QLabel("Loading…")
+        self._loading_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._loading_label.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
         self._media_stack = QStackedLayout()
         self._media_stack.addWidget(self._surface)  # index 0
         self._media_stack.addWidget(self._waveform_view)  # index 1
         self._media_stack.addWidget(self._transcript_view)  # index 2
+        self._media_stack.addWidget(self._loading_label)  # index 3
         media_visual = QWidget()
         media_visual.setLayout(self._media_stack)
 
@@ -935,8 +1058,19 @@ class _DetailMediaViewer(QWidget):
         self._player.positionChanged.connect(self._on_position_changed)
         self._player.durationChanged.connect(self._on_duration_changed)
         self._player.playbackStateChanged.connect(self._on_playback_state_changed)
+        self._player.mediaStatusChanged.connect(self._on_media_status_changed)
         self._player.errorOccurred.connect(self._on_error)
         self._slider_being_dragged = False
+        # set_file()'s own open draws on VideoTimelineWidget's shared
+        # media-job queue too (TODO `dd10108`) -- _load_pending/
+        # _pending_seek_ms track "still waiting for this specific open
+        # to actually finish" so load_finished fires (releasing the
+        # caller's queue slot) exactly once per set_file() call, and so
+        # the deferred seek-to-the-query-point (TODO `5c6110a`'s own
+        # "show up initially set at the timeline playhead") happens
+        # only once the file is actually ready to be seeked.
+        self._load_pending = False
+        self._pending_seek_ms = 0
 
         self._name_label = QLabel("Select a row to view its recording.")
         self._name_label.setWordWrap(True)
@@ -949,6 +1083,11 @@ class _DetailMediaViewer(QWidget):
         self._slider = QSlider(Qt.Orientation.Horizontal)
         self._slider.setRange(0, 0)
         self._slider.setEnabled(False)
+        # A bit shorter than the default (TODO `dd10108`, reported
+        # directly by the user): at full height, crowded against the
+        # new "Sync Timeline" button added right after it (below), the
+        # handle's own circular part was getting visually obscured.
+        self._slider.setMaximumHeight(18)
         self._slider.sliderPressed.connect(self._on_slider_pressed)
         self._slider.sliderMoved.connect(self._on_seek_requested)  # live seek while dragging
         self._slider.sliderReleased.connect(self._on_slider_released)
@@ -960,11 +1099,22 @@ class _DetailMediaViewer(QWidget):
         self._sync_button.setEnabled(False)
         self._sync_button.clicked.connect(self.sync_requested)
 
-        transport = QHBoxLayout()
-        transport.addWidget(self._play_button)
-        transport.addWidget(self._slider, 1)
-        transport.addWidget(self._time_label)
-        transport.addWidget(self._sync_button)
+        # Play/slider/time on their own row, Sync Timeline on a second
+        # one below it (TODO `dd10108`) -- cramming all four into one
+        # row left too little width for the slider, which is what
+        # obscured its own handle in the first place; a second row
+        # sidesteps that instead of fighting over the same horizontal
+        # space.
+        playback_row = QHBoxLayout()
+        playback_row.addWidget(self._play_button)
+        playback_row.addWidget(self._slider, 1)
+        playback_row.addWidget(self._time_label)
+        sync_row = QHBoxLayout()
+        sync_row.addStretch()
+        sync_row.addWidget(self._sync_button)
+        transport = QVBoxLayout()
+        transport.addLayout(playback_row)
+        transport.addLayout(sync_row)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -983,9 +1133,37 @@ class _DetailMediaViewer(QWidget):
 
         self.destroyed.connect(_teardown)
 
-    def set_file(self, path: Path, label: str, kind: str) -> None:
+    def show_loading(self, label: str) -> None:
+        """Shown by `VideoTimelineWidget` *before* submitting a
+        `set_file()` call to its shared media-job queue (TODO
+        `dd10108`) -- covers the "waiting for a free slot" window,
+        which is where any real delay actually comes from (a local
+        file's own `QMediaPlayer` open is normally fast once it
+        starts); there's no need to show a separate state once the
+        slot's been granted and `set_file()` itself is about to run."""
+        self._player.stop()
+        self._surface.clear()
+        self._waveform_view.clear()
+        self._play_button.setEnabled(False)
+        self._slider.setEnabled(False)
+        self._sync_button.setEnabled(False)
+        self._name_label.setText(f"Loading {label}…")
+        self._media_stack.setCurrentIndex(3)
+
+    def set_file(self, path: Path, label: str, kind: str, position_ms: int = 0) -> None:
+        """`position_ms` (TODO `dd10108`) is where to seek once the
+        file actually finishes loading -- `_on_media_status_changed`
+        performs the real `setPosition()` call, not this method
+        directly, since the file isn't necessarily seekable the
+        instant `setSource()` returns. This is what makes the viewer
+        "show up initially set at the same time as the timeline
+        playhead" (the user's own words) true even for a freshly
+        -opened file, not just a reseek of an already-open one."""
+        self._load_pending = True
+        self._pending_seek_ms = max(0, position_ms)
         if not path.is_file():
             self.clear(f"`{label}` no longer exists.")
+            self._finish_pending_load()
             return
         self._player.stop()
         self._surface.clear()
@@ -1002,6 +1180,24 @@ class _DetailMediaViewer(QWidget):
             self._waveform_view.set_peaks(audio_waveform.compute_peaks(path, _WAVEFORM_BUCKET_COUNT))
         else:
             self._media_stack.setCurrentIndex(0)
+        QTimer.singleShot(_VIEWER_LOAD_TIMEOUT_MS, self._finish_pending_load)
+
+    def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        if status in (
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+            QMediaPlayer.MediaStatus.InvalidMedia,
+            QMediaPlayer.MediaStatus.NoMedia,
+        ):
+            self._finish_pending_load()
+
+    def _finish_pending_load(self) -> None:
+        if not self._load_pending:
+            return
+        self._load_pending = False
+        if self._pending_seek_ms:
+            self._player.setPosition(self._pending_seek_ms)
+        self.load_finished.emit()
 
     def seek_to(self, position_ms: int) -> None:
         """Seeks within the already-loaded file without reloading it
@@ -1164,6 +1360,7 @@ class _DetailMediaViewer(QWidget):
         if error != QMediaPlayer.Error.NoError:
             logger.error("Video Timeline detail viewer playback error: %s", error_string)
             self._name_label.setText(f"Playback error: {error_string}")
+            self._finish_pending_load()  # errorOccurred isn't guaranteed to come with a terminal mediaStatusChanged too
 
 
 class VideoTimelineWidget(QWidget):
@@ -1177,8 +1374,11 @@ class VideoTimelineWidget(QWidget):
         # only a genuinely new entry gets a fresh probing QMediaPlayer.
         self._cache: dict[tuple, Track] = {}
         self._duration_players: dict[tuple, QMediaPlayer] = {}
-        # Probes waiting for a free slot (see _MAX_CONCURRENT_PROBES).
-        self._pending_probes: list[tuple[tuple, Track, object]] = []
+        # Shared throttle (TODO `dd10108`) across duration probing,
+        # thumbnail-capture subprocesses, and the embedded viewer's own
+        # file opens -- see _MediaJobQueue's own docstring.
+        self._media_queue = _MediaJobQueue(_MAX_CONCURRENT_MEDIA_JOBS)
+        self._thumbnail_processes: dict[tuple, QProcess] = {}
         self._tracks: dict[str, list[Track]] = {kind: [] for kind in TRACK_KINDS}
         self._query_ms: int | None = None
         # Sessions (TODO 9a5c105): shared, project-level data
@@ -1246,6 +1446,7 @@ class VideoTimelineWidget(QWidget):
 
         self._ruler = _TimelineRuler()
         self._ruler.query_requested.connect(self._on_query)
+        self._ruler.thumbnail_requested.connect(self._on_thumbnail_requested)
 
         # Always-present, not a tooltip-only explanation: the "~"
         # marker (see effective_start_ms's own docstring) only ever
@@ -1289,6 +1490,11 @@ class VideoTimelineWidget(QWidget):
         self._viewer.setMinimumHeight(180)
         self._viewer.sync_requested.connect(self._on_viewer_sync_requested)
         self._viewer.playhead_time_requested.connect(self._on_query)
+        # Opening a file in the viewer draws on the same shared
+        # QMediaPlayer-opening budget as probing/thumbnailing (TODO
+        # `dd10108`) -- load_finished fires once that open is actually
+        # done (loaded, errored, or timed out), freeing the slot.
+        self._viewer.load_finished.connect(self._media_queue.release)
         # The Track currently loaded into self._viewer (TODO `5c6110a`),
         # or None -- see DetailRow.track's own docstring for why
         # identity comparison against this is how a timeline move tells
@@ -1313,11 +1519,14 @@ class VideoTimelineWidget(QWidget):
         # FFmpeg-backend close hang; see desk_widgets/video_player/
         # widget.py's own teardown comment for the fuller rationale).
         duration_players = self._duration_players
+        thumbnail_processes = self._thumbnail_processes
         refresh_timer_holder: list[QTimer] = []
 
         def _teardown() -> None:
             for player in duration_players.values():
                 player.stop()
+            for process in thumbnail_processes.values():
+                process.kill()  # a disposable child -- no graceful-shutdown handshake needed, same as _kill_thumbnail_job
             for t in refresh_timer_holder:
                 t.stop()
 
@@ -1352,12 +1561,27 @@ class VideoTimelineWidget(QWidget):
         for key in list(self._cache):
             if key not in seen_keys:
                 del self._cache[key]
-                self._pending_probes = [p for p in self._pending_probes if p[0] != key]
+                # A job already *in flight* for this now-gone key is
+                # torn down directly; one still sitting in
+                # self._media_queue's own pending list (not yet
+                # started) is left alone rather than surgically
+                # removed -- the generic queue only holds opaque
+                # closures, not per-job keys, to stay reusable across
+                # probe/thumbnail/viewer-open jobs (TODO `dd10108`), so
+                # it has no way to find "the one for this key" to drop.
+                # It'll simply run later against a path that no longer
+                # exists and fail/no-op the same way a still-in-flight
+                # one already has to tolerate (errorOccurred, a probe
+                # timeout) -- wasted, not wrong.
                 player = self._duration_players.pop(key, None)
                 if player is not None:
                     player.stop()
                     player.deleteLater()
-        self._pump_probes()
+                    self._media_queue.release()
+                process = self._thumbnail_processes.pop(key, None)
+                if process is not None:
+                    process.kill()
+                    self._media_queue.release()
         active_session = self._find_session(self._active_session_id)
         if active_session is not None:
             tracks = {kind: [t for t in lst if _track_overlaps_session(t, active_session)] for kind, lst in tracks.items()}
@@ -1381,28 +1605,22 @@ class VideoTimelineWidget(QWidget):
         if cached is not None:
             track.end_ms = track.start_ms + cached
             return track
-        self._pending_probes.append((key, track, entry))
-        self._pump_probes()
+        self._media_queue.submit(lambda: self._start_duration_probe(key, track, entry))
         return track
 
-    def _pump_probes(self) -> None:
-        """Start queued duration probes, at most _MAX_CONCURRENT_PROBES
-        at a time. Opening dozens of `QMediaPlayer`s at once deadlocks the
-        whole app inside AVFoundation (confirmed: ~30 simultaneous probes
-        froze Desk on load, main thread stuck in `-[AVAsset metadata]`)."""
-        while self._pending_probes and len(self._duration_players) < _MAX_CONCURRENT_PROBES:
-            key, track, entry = self._pending_probes.pop(0)
-            # No QAudioOutput anywhere: this widget never plays audible
-            # sound, and no QVideoSink either (see _on_thumbnail_frame's
-            # docstring). Only durationChanged is wired up.
-            player = QMediaPlayer(self)
-            player.durationChanged.connect(lambda duration_ms, k=key, tr=track: self._on_duration_known(k, tr, duration_ms))
-            player.errorOccurred.connect(lambda error, message, k=key, name=entry.name: self._on_player_error(k, name, error, message))
-            self._duration_players[key] = player
-            # An in-progress recording may never report either way; don't let
-            # it hold a slot forever.
-            QTimer.singleShot(_PROBE_TIMEOUT_MS, lambda k=key, p=player: self._release_probe(k, p))
-            player.setSource(QUrl.fromLocalFile(str(entry.path)))
+    def _start_duration_probe(self, key: tuple, track: Track, entry) -> None:
+        # No QAudioOutput anywhere: this widget never plays audible
+        # sound, and no QVideoSink either -- only durationChanged is
+        # wired up (thumbnail capture is a separate subprocess, see
+        # _start_thumbnail_job, not anything this player does).
+        player = QMediaPlayer(self)
+        player.durationChanged.connect(lambda duration_ms, k=key, tr=track: self._on_duration_known(k, tr, duration_ms))
+        player.errorOccurred.connect(lambda error, message, k=key, name=entry.name: self._on_player_error(k, name, error, message))
+        self._duration_players[key] = player
+        # An in-progress recording may never report either way; don't let
+        # it hold a slot forever.
+        QTimer.singleShot(_PROBE_TIMEOUT_MS, lambda k=key, p=player: self._release_probe(k, p))
+        player.setSource(QUrl.fromLocalFile(str(entry.path)))
 
     def _release_probe(self, key: tuple, player) -> None:
         if self._duration_players.get(key) is not player:
@@ -1410,58 +1628,14 @@ class VideoTimelineWidget(QWidget):
         del self._duration_players[key]
         player.stop()
         player.deleteLater()
-        self._pump_probes()
-
-    def _on_thumbnail_frame(self, key: tuple, track: Track, frame, sink, player) -> None:
-        """Not currently connected to anything live (TODO 73bf5ee) --
-        confirmed directly, twice, that actually calling `.play()` on
-        a real recording purely to capture one frame is not safe in
-        this environment: a small (~2 MB, several-minute) real screen
-        recording delivered zero frames to a `QVideoSink` after 6+
-        real seconds of buffered, genuinely-advancing playback (not
-        hung -- `position()` kept climbing, `mediaStatus()` stayed
-        healthy, nothing ever reached the sink), and a larger
-        (~140 MB) real screen recording **segfaulted the whole
-        process** under the identical setup -- not a Python exception
-        anything here could catch, a hard native crash, confirmably
-        worse than the already-documented `QMediaPlayer` close-hang
-        this widget otherwise guards against (`QT_MEDIA_BACKEND=
-        darwin`). Neither the default nor the `darwin` backend, and
-        neither a `play()`-then-pause nor a `pause()`-then-`seek(0)`
-        approach, avoided it in quick testing. This coordination logic
-        (populate `track.thumbnail` from a real frame once, then
-        safely disconnect/pause without touching an already-torn-down
-        player -- see the two "already torn down" checks below) is
-        kept, tested against a synthetic frame, and ready to wire back
-        up once there's a safe way to actually obtain one -- e.g. a
-        separate-process `ffmpeg`/`ffprobe` snapshot, the same
-        "managed external subprocess" direction already parked in
-        `PARKINGLOT.md` for a different reason -- rather than calling
-        `.play()` on a real `QMediaPlayer` in-process again."""
-        if track.thumbnail is not None:
-            return
-        image = frame.toImage()
-        if image.isNull():
-            return
-        track.thumbnail = image.scaledToHeight(_RULER_ROW_PX, Qt.TransformationMode.SmoothTransformation)
-        self._ruler.update()
-        if key not in self._duration_players:
-            # Already popped (and stopped/deleteLater'd) by
-            # _on_duration_known, possibly just before this frame
-            # arrived -- player/sink may already be gone; the
-            # thumbnail itself is still good (it came from this
-            # signal's own argument, not from touching the player), so
-            # only skip the parts that would touch a maybe-dead object.
-            return
-        sink.videoFrameChanged.disconnect()
-        player.pause()
+        self._media_queue.release()
 
     def _on_duration_known(self, key: tuple, track: Track, duration_ms: int) -> None:
         player = self._duration_players.pop(key, None)
         if player is not None:
             player.stop()
             player.deleteLater()
-        self._pump_probes()
+            self._media_queue.release()
         if duration_ms <= 0:
             return  # leave it permanently "measuring…" -- see _on_player_error
         track.end_ms = track.start_ms + duration_ms
@@ -1479,6 +1653,119 @@ class VideoTimelineWidget(QWidget):
             # track permanently "measuring…" rather than treating this
             # as a widget bug; still clean up the now-dead player.
             logger.info("Video Timeline: couldn't read duration for %s: %s", name, message)
+
+    # -- thumbnails (TODO `dd10108`) --------------------------------------
+    #
+    # Reviving TODO `73bf5ee`'s own video-bar thumbnails, shipped without
+    # the actual frame capture because grabbing a QVideoSink frame
+    # in-process is confirmed unsafe (LEARNINGS.md: a real recording
+    # either delivered zero frames, or segfaulted the whole process).
+    # desk.video_thumbnail does the exact same QMediaPlayer/QVideoSink
+    # work, just in a disposable child process -- a crash there only
+    # kills the child.
+
+    def _on_thumbnail_requested(self, track: Track) -> None:
+        """Connected to `_TimelineRuler.thumbnail_requested` -- fired at
+        most once per `Track` (that signal's own `thumbnails_requested`
+        guard), the first time its bar is painted wide enough to show
+        at least one."""
+        key = _entry_key(track.entry)
+        cached = self._load_cached_thumbnails(track.entry)
+        if cached:
+            track.thumbnails = cached
+            self._ruler.update()
+            return
+        self._media_queue.submit(lambda: self._start_thumbnail_job(key, track))
+
+    def _load_cached_thumbnails(self, entry) -> dict:
+        """Thumbnails already captured on a previous run and referenced
+        in this file's own metadata (TODO `dd10108`'s own caching ask)
+        -- no subprocess needed at all when these are still fresh
+        (`get_tag` already returns nothing for a stale/missing tag)."""
+        tag = media_metadata.get_tag(entry.path, _duration_tag_name(entry))
+        names = tag.get("thumbnails") if isinstance(tag, dict) else None
+        if not isinstance(names, dict):
+            return {}
+        images = {}
+        for label, filename in names.items():
+            if label not in ("first", "middle", "last") or not isinstance(filename, str):
+                continue
+            found = media_metadata.thumbnail_path(entry.path, filename)
+            if found is None:
+                continue
+            image = QImage(str(found))
+            if not image.isNull():
+                images[label] = image
+        return images
+
+    def _start_thumbnail_job(self, key: tuple, track: Track) -> None:
+        if track.end_ms is None or track.entry.path is None:
+            self._media_queue.release()
+            return
+        duration_ms = track.end_ms - track.start_ms
+        if duration_ms <= 0:
+            self._media_queue.release()
+            return
+        # "first" always; "last"/"middle" only once there's enough
+        # separate duration for them to mean something different from
+        # "first" (and from each other) -- small margins (not just
+        # 0/duration/duration/2) so a very short recording doesn't ask
+        # for three near-identical frames.
+        labels = ["first"]
+        targets = [min(100, duration_ms // 2)]
+        if duration_ms > 1_000:
+            labels.append("last")
+            targets.append(max(0, duration_ms - 200))
+        if duration_ms > 2_000:
+            labels.append("middle")
+            targets.append(duration_ms // 2)
+        out_dir = tempfile.mkdtemp(prefix="desk-video-timeline-thumb-")
+        stem = "thumb"
+        argv = video_thumbnail.build_argv(sys.executable, str(track.entry.path), out_dir, stem, targets)
+        process = QProcess(self)
+        process.finished.connect(
+            lambda *_a, k=key, tr=track, d=out_dir, lbls=labels, p=process: self._on_thumbnail_process_finished(k, tr, d, lbls, p)
+        )
+        self._thumbnail_processes[key] = process
+        QTimer.singleShot(_THUMBNAIL_TIMEOUT_MS, lambda k=key, p=process: self._kill_thumbnail_job(k, p))
+        process.start(argv[0], argv[1:])
+
+    def _kill_thumbnail_job(self, key: tuple, process) -> None:
+        if self._thumbnail_processes.get(key) is not process:
+            return  # already finished normally
+        process.kill()  # its own `finished` handler does the rest (and is the only one that releases the queue slot)
+
+    def _on_thumbnail_process_finished(self, key: tuple, track: Track, out_dir: str, labels: list[str], process) -> None:
+        if self._thumbnail_processes.get(key) is not process:
+            return  # already handled (e.g. the key's own recording vanished -- see refresh())
+        del self._thumbnail_processes[key]
+        process.deleteLater()
+        images: dict[str, QImage] = {}
+        stored_names: dict[str, str] = {}
+        for i, label in enumerate(labels):
+            png_path = Path(out_dir) / f"thumb.{i}.png"
+            if not png_path.is_file():
+                continue  # this target timed out in the subprocess -- not every label is guaranteed one
+            image = QImage(str(png_path))
+            if image.isNull():
+                continue
+            images[label] = image.scaledToHeight(_RULER_ROW_PX, Qt.TransformationMode.SmoothTransformation)
+            filename = f"{track.entry.path.name}.{label}.thumb.png"
+            if media_metadata.store_thumbnail(track.entry.path, filename, png_path.read_bytes()) is not None:
+                stored_names[label] = filename
+        shutil.rmtree(out_dir, ignore_errors=True)
+        track.thumbnails = images
+        if stored_names:
+            tag_name = _duration_tag_name(track.entry)
+            existing = media_metadata.get_tag(track.entry.path, tag_name)
+            merged = dict(existing) if isinstance(existing, dict) else {}
+            merged["thumbnails"] = stored_names
+            try:
+                media_metadata.set_tags(track.entry.path, {tag_name: merged})
+            except media_metadata.MetadataError:
+                pass  # a cache; failing to record it only means capturing again next time
+        self._ruler.update()
+        self._media_queue.release()
 
     def _build_transcript_track(self, entry) -> Track:
         segments: tuple = ()
@@ -1776,7 +2063,23 @@ class VideoTimelineWidget(QWidget):
         load only when `r.track` isn't already what's loaded -- see
         `DetailRow.track`'s own docstring for why identity is the right
         comparison). Either way, ends with the viewer positioned at
-        `ms`'s own equivalent point within the row's file/transcript."""
+        `ms`'s own equivalent point within the row's file/transcript --
+        a file-kind full load (TODO `dd10108`) passes `ms`'s own
+        file-relative offset into `set_file()` itself (performed once
+        the file is actually ready, not before) rather than seeking
+        separately afterward, which is what makes this true even
+        though the open itself is now queued/deferred.
+
+        A genuinely new file-kind load (not a transcript -- see TODO
+        `dd10108`'s own plan for why transcripts stay sync/direct)
+        goes through `self._media_queue` the same way probing/
+        thumbnailing already do, since opening a `QMediaPlayer` here
+        draws on the exact same budget. `self._viewer_track` is only
+        updated once the queued job actually starts (inside the
+        closure below), not at submit time -- so a timeline move that
+        lands while a load is still queued correctly sees "nothing of
+        this matches yet" rather than wrongly treating a not
+        -yet-loaded file as already current."""
         if r.kind == "transcript":
             if r.track is None or r.transcript_highlight is None:
                 self._viewer.clear(f"No media file for {TRACK_LABELS[r.kind]} at this time.")
@@ -1792,9 +2095,13 @@ class VideoTimelineWidget(QWidget):
             if reseek_only and r.track is self._viewer_track:
                 self._viewer.seek_to(local_ms)
             else:
-                self._viewer.set_file(r.path, r.details, r.kind)
-                self._viewer.seek_to(local_ms)
-                self._viewer_track = r.track
+                self._viewer.show_loading(r.details)
+
+                def _start(path=r.path, label=r.details, kind=r.kind, pos=local_ms, track=r.track):
+                    self._viewer_track = track
+                    self._viewer.set_file(path, label, kind, pos)
+
+                self._media_queue.submit(_start)
         else:
             self._viewer.clear(f"No media file for {TRACK_LABELS[r.kind]} at this time.")
             self._viewer_track = None

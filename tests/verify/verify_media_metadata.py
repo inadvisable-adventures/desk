@@ -97,11 +97,32 @@ with tempfile.TemporaryDirectory() as d:
             check("nothing written next to a read-only file", not (ro / "b.mp4.deskmetadata").exists())
             check("fallback is read back", mm.get(g, desk)["tags"] == {"video": {"duration_ms": 5}} and mm.get(g, desk)["metadata_file"] == str(expected))
             check("fallback without a desk dir is a clear error", "no Desk directory" in (raises(mm.set_tags, g, {"a": 1}, None) or ""))
+
+            # TODO dd10108: store_thumbnail falls back the same way
+            thumb_name = "b.mp4.first.thumb.png"
+            thumb_stored = mm.store_thumbnail(g, thumb_name, b"PNGDATA", desk)
+            check(
+                "store_thumbnail falls back to the same per-parent-dir directory as the metadata sidecar",
+                thumb_stored == expected.parent / thumb_name and thumb_stored.is_file(),
+            )
+            check("nothing written next to a read-only file for the thumbnail either", not (ro / thumb_name).exists())
+            check("thumbnail_path resolves the fallback copy", mm.thumbnail_path(g, thumb_name, desk) == thumb_stored)
     finally:
         os.chmod(ro, stat.S_IRWXU)
 
     h1, h2 = root / "p1" / "same.wav", root / "p2" / "same.wav"
     check("fallback dir hash depends on the directory, not just the filename", mm.fallback_path(h1, desk).parent != mm.fallback_path(h2, desk).parent and mm.fallback_path(h1, desk).name == mm.fallback_path(h2, desk).name)
+
+    # TODO dd10108: store_thumbnail/thumbnail_path -- colocated with the
+    # media's own metadata sidecar (desk_widgets/video_timeline/widget.py's
+    # own screen/camera thumbnail cache).
+    thumb_media = media_dir / "a.wav"
+    thumb_filename = "a.wav.first.thumb.png"
+    thumb_path = mm.store_thumbnail(thumb_media, thumb_filename, b"\x89PNG-fake-bytes")
+    check("store_thumbnail writes adjacent to the media file", thumb_path == thumb_media.with_name(thumb_filename) and thumb_path.read_bytes() == b"\x89PNG-fake-bytes")
+    check("thumbnail_path resolves an adjacent thumbnail", mm.thumbnail_path(thumb_media, thumb_filename) == thumb_path)
+    check("a never-written thumbnail name resolves to None", mm.thumbnail_path(thumb_media, "nope.first.thumb.png") is None)
+    check("overwriting an existing thumbnail replaces its bytes", mm.store_thumbnail(thumb_media, thumb_filename, b"new-bytes") == thumb_path and thumb_path.read_bytes() == b"new-bytes")
 
     # adjacent write later succeeds -> the fallback copy goes away
     stale_fb = mm.fallback_path(f, desk)

@@ -209,6 +209,55 @@ def get_tag(path, name: str, desk_dir: Path | None = None, allow_stale: bool = F
     return info["tags"].get(name)
 
 
+def store_thumbnail(media, filename: str, data: bytes, desk_dir: Path | None = None) -> Path | None:
+    """Writes `data` (e.g. a PNG-encoded still frame) colocated with
+    wherever `media`'s own `.deskmetadata` sidecar lives or would live
+    (TODO `dd10108`) -- adjacent to the media file if that's writable,
+    this module's own per-parent-dir fallback under `.desk_temp/
+    metadata/` otherwise, same resilience `set_tags`'s own internal
+    `_store` already has for the sidecar itself. `filename` is the
+    caller's own choice (`desk_widgets/video_timeline/widget.py` uses
+    `f"{media.name}.<first|middle|last>.thumb.png"`); the caller is
+    expected to record it in a tag (via `set_tags`) so a later read
+    knows both where to look (this function, or `thumbnail_path`
+    below) and which file to ask for, without needing to reconstruct
+    a naming convention. Returns the path actually written, or `None`
+    if neither location is writable -- a missing thumbnail is treated
+    as gracefully absent, not an error, same posture `_find` already
+    has for a missing metadata file."""
+    desk_dir = desk_dir if desk_dir is not None else _default_desk_dir()
+    media = absolute_media_path(media, desk_dir)
+    candidates = [media.with_name(filename)]
+    if desk_dir is not None:
+        candidates.append(fallback_path(media, desk_dir).parent / filename)
+    for candidate in candidates:
+        try:
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            candidate.write_bytes(data)
+            return candidate
+        except OSError:
+            continue
+    return None
+
+
+def thumbnail_path(media, filename: str, desk_dir: Path | None = None) -> Path | None:
+    """Resolves a thumbnail `filename` (as returned by `store_thumbnail`,
+    or read back from wherever a caller recorded one in a tag) to
+    wherever it actually landed -- adjacent to the media file, or this
+    module's own fallback directory, whichever one actually has it.
+    `None` if neither does (the file was never written, or was since
+    deleted)."""
+    desk_dir = desk_dir if desk_dir is not None else _default_desk_dir()
+    media = absolute_media_path(media, desk_dir)
+    candidates = [media.with_name(filename)]
+    if desk_dir is not None:
+        candidates.append(fallback_path(media, desk_dir).parent / filename)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def recording_frame0_ms(path, desk_dir: Path | None = None) -> int | None:
     """Epoch ms of a DeskRecorder recording's first real frame/sample: the `recording` tag's
     `frame0_ms` (stale accepted -- the start moment is about when it began, not about its

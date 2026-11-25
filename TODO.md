@@ -6,6 +6,86 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
+dd10108. COMPLETED: Video Timeline widget, six related changes
+   requested directly by the user. (1) Load previews/metadata async in
+   a throttled queue, max four at a time, with placeholders shown
+   while waiting. (2) Add back real screen/camera thumbnails (first
+   frame, plus optional last, plus optional middle, each only if it
+   fits) -- shipped without them in TODO `73bf5ee` because grabbing a
+   real frame in-process is confirmed unsafe (segfault risk,
+   `LEARNINGS.md`) -- using the new queue from (1). (3) Shrink the
+   embedded viewer's own progress bar a bit; it didn't fit alongside
+   the "Sync Timeline" button and the slider's own handle was getting
+   obscured. (4) Cache thumbnails next to the metadata file and
+   reference them there. (5) Loading video/audio into the viewer uses
+   the queue+placeholder from (1) too. (6) Switching between table
+   rows shows the viewer up initially set to the same point in time as
+   the timeline playhead.
+
+   [planned: video-timeline-async-queue-thumbnails-and-viewer-polish.md (COMPLETED)]
+
+   COMPLETED 2026-11-24: `_MediaJobQueue` (new, generic: a zero-arg
+   callable per job, `submit()`/`release()`, at most `max_concurrent`
+   active) generalizes the existing duration-probing queue to also
+   throttle thumbnail-capture subprocesses and the viewer's own file
+   opens -- all three draw on the same QMediaPlayer-opening budget that
+   `LEARNINGS.md` already documents melting down past ~30 concurrent.
+   New `src/desk/video_thumbnail.py`: a standalone script (no
+   `desk.*` imports -- invoked by its own file path, `sys.executable
+   <file> ...`, not as a package module) that plays a real file in a
+   disposable child process and seeks to up to 3 targets, saving each
+   frame it gets; a crash there only kills the child. Not `ffmpeg` (per
+   `PARKINGLOT.md`'s own leading idea) -- not a dependency this project
+   can assume is installed (`desk.speech`'s own docstring already says
+   so). New `desk.media_metadata.store_thumbnail`/`thumbnail_path`
+   colocate a thumbnail PNG with wherever a file's own `.deskmetadata`
+   sidecar lives/would live; the capture result is referenced by
+   filename in that same tag (`{"thumbnails": {"first": "...",
+   ...}}`), so a later run loads straight from the cache, no
+   subprocess at all. `Track.thumbnails` (a dict, not a positional
+   tuple -- which labels are present can vary) + `_paint_thumbnails`
+   lay out however many of up to 3 captured frames fit, "first" then
+   "last" then "middle" in priority when space is short, always drawn
+   chronologically left-to-right. `_DetailMediaViewer` gained a
+   "Loading…" placeholder page (`show_loading`, shown before a
+   `set_file()` call is even submitted to the shared queue) and a
+   `load_finished` signal (releases the caller's queue slot once the
+   open is actually done); `set_file()` now takes `position_ms`,
+   seeked once the file is actually ready (`mediaStatusChanged`), not
+   before -- this is what makes (6) true even though the open itself
+   is now deferred. The transport row split in two (play/slider/time,
+   then Sync Timeline below) and the slider got a shorter
+   `setMaximumHeight`, fixing (3).
+   **Known, accepted tradeoffs** (effort-scoped, documented in the
+   plan): a job still queued (not yet started) for an entry that then
+   disappears isn't surgically cancelled (the generic queue only holds
+   opaque closures, not per-job keys) -- it just runs later and fails/
+   no-ops gracefully, wasted but not wrong; rapid row-flipping before a
+   queued viewer load resolves can submit a duplicate load, and (rarer)
+   can under-count the shared queue's own active total by one until
+   that viewer is used again, since `_DetailMediaViewer` tracks only
+   one pending-load's worth of state at a time.
+   Tests: `verify_video_timeline_widget.py` grew from 120 to 158 checks
+   (the queue's own throttling, `video_thumbnail.build_argv`, the
+   thumbnail-process-finished coordination logic against synthetic
+   output files -- no real decoding, same posture every other test
+   here already takes -- cache-hit loading, ruler layout/priority at
+   1/2/3-thumbnail widths). `verify_media_metadata.py` grew from 29 to
+   36 (store_thumbnail/thumbnail_path, adjacent and fallback). Found
+   and fixed along the way (`LEARNINGS.md`): painting the ruler
+   anywhere in this test file now incidentally requests a real
+   thumbnail capture for any screen/camera track, which was spawning
+   real background subprocesses that outlived (and then crashed
+   against) an already-closed widget -- fixed by patching the
+   triggering method out at the class level for this whole test file,
+   verifying the real subprocess-coordination logic directly/
+   synthetically instead. Full `tests/verify/` suite (272
+   non-`disabled_` scripts) re-run clean.
+   **Live verification not done** -- same reasoning as TODO `67fb7cd`'s
+   own Status section; real thumbnail capture against a real recording
+   especially needs eyes on it, not just headless checks against
+   synthetic output files.
+
 5c6110a. COMPLETED: Video Timeline widget: two-way timeline/viewer
    position sync, requested directly by the user. (1) A "Sync
    Timeline" button on the embedded player moves the *timeline*
