@@ -6,6 +6,17 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
+a28aa17. Video timeline widget: the readout's clickable file link (TODO `73bf5ee`)
+   didn't surface a preview for the user live. Replace it with a taller
+   bottom area split in half -- a metadata table (left) of what's active
+   per kind at the queried point, and an embedded media viewer (right)
+   that plays whichever file-kind row is selected, instead of handing
+   off to a separate `video_player` instance. Requested directly by the
+   user. Prioritized to the top. Needs a plan before implementing -- see
+   plans/video-timeline-widget-detail-panel.md.
+
+   [planned: video-timeline-widget-detail-panel.md]
+
 c8a362c. COMPLETED: Generic media metadata service. Every media file may have a `<name>.deskmetadata` JSON sidecar
    (`{filename, filesize, tags}`), placed next to the file when that location is writable with room to
    spare, otherwise at `.desk_temp/metadata/<hash of the absolute directory>/<name>.deskmetadata`. The
