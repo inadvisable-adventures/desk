@@ -32,9 +32,9 @@ Each media file may have one metadata file named after it, with `.deskmetadata` 
 **Where it lives.** Next to the media file whenever that works. If the directory is read-only, out of space or
 otherwise not writable, it goes to `.desk_temp/metadata/<hash of the file's absolute directory>/<filename>.deskmetadata`
 in the current Desk directory instead. Reads look next to the file first, then there. You never need to know
-which: use the API and it returns `metadata_file`. Writes are atomic (temp file, then rename). Next to your own
-project's media, the sidecar is a real file in your tree: add `*.deskmetadata` to `.gitignore` if you do not want
-it committed.
+which: use the API and it returns `metadata_file`. Writes are atomic (temp file, then rename). Media in the project tree
+keeps its metadata beside it even if the media file itself is git-ignored; the sidecar is meant to be committed
+with the project.
 
 ## Using it
 
