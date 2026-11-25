@@ -17,6 +17,19 @@ import struct
 import wave
 from pathlib import Path
 
+# A cap on how many frames are actually *read* per bucket (TODO
+# `27cd3ad`), independent of how many frames a bucket spans. Without
+# this, a bucket's own span grows with the file's own length for a
+# fixed bucket_count -- a 20-minute recording's buckets are each tens
+# of thousands of frames, when reading a much smaller leading window
+# already represents that span just as usefully at the pixel widths
+# this is ever drawn at (a timeline bar, or a small preview pane --
+# neither can show 20 minutes of fine detail in a few hundred pixels
+# regardless). Deliberately a lower level of detail for a long file,
+# not a bug: this caps the *read*, not the requested bucket_count, so
+# resolution in time is still whatever the caller asked for.
+_MAX_FRAMES_PER_BUCKET = 4096
+
 
 def compute_peaks(path: Path, bucket_count: int) -> list[float] | None:
     """Peak amplitude (0..1) per bucket, downsampled from the file's
@@ -30,7 +43,19 @@ def compute_peaks(path: Path, bucket_count: int) -> list[float] | None:
     that doesn't parse that way or has no frames -- callers fall back
     to a plain color-fill bar / no waveform at all, the same
     graceful-degradation posture `effective_start_ms`'s own sidecar
-    fallback already uses."""
+    fallback already uses.
+
+    Reads at most `_MAX_FRAMES_PER_BUCKET` frames from the *start* of
+    each bucket, seeking (`setpos`) past the rest rather than reading
+    and discarding it -- total I/O is `bucket_count *
+    _MAX_FRAMES_PER_BUCKET` frames at most, independent of the file's
+    own length, instead of the whole file every time (confirmed this
+    matters: a 20-minute 16-bit-PCM recording is on the order of 100 MB
+    of raw frames to read-and-unpack just to produce a few hundred
+    output floats). A short file (every existing caller's own test
+    fixtures) never hits the cap at all -- its own bucket span is
+    already smaller than `_MAX_FRAMES_PER_BUCKET`, so this reads every
+    frame in it exactly like before."""
     try:
         with wave.open(str(path), "rb") as handle:
             if handle.getsampwidth() != 2:
@@ -39,22 +64,19 @@ def compute_peaks(path: Path, bucket_count: int) -> list[float] | None:
             n_frames = handle.getnframes()
             if n_frames <= 0:
                 return None
-            raw = handle.readframes(n_frames)
+            bucket_frames = max(1, n_frames // max(1, bucket_count))
+            window_frames = min(bucket_frames, _MAX_FRAMES_PER_BUCKET)
+            peaks = []
+            frame = 0
+            while frame < n_frames:
+                handle.setpos(frame)
+                raw = handle.readframes(min(window_frames, n_frames - frame))
+                sample_count = len(raw) // 2
+                samples = struct.unpack(f"<{sample_count}h", raw[: sample_count * 2]) if sample_count > 0 else ()
+                if channels > 1:
+                    samples = samples[::channels]  # one channel only -- "low-res" extends to this too
+                peaks.append(max((abs(s) for s in samples), default=0) / 32768.0)
+                frame += bucket_frames
     except (OSError, wave.Error, EOFError):
         return None
-    sample_count = len(raw) // 2
-    if sample_count <= 0:
-        return None
-    samples = struct.unpack(f"<{sample_count}h", raw[: sample_count * 2])
-    if channels > 1:
-        samples = samples[::channels]  # one channel only -- "low-res" extends to this too
-    if not samples:
-        return None
-    bucket_size = max(1, len(samples) // max(1, bucket_count))
-    peaks = []
-    for i in range(0, len(samples), bucket_size):
-        chunk = samples[i : i + bucket_size]
-        if not chunk:
-            continue
-        peaks.append(max(abs(s) for s in chunk) / 32768.0)
-    return peaks
+    return peaks if peaks else None

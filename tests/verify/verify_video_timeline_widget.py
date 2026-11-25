@@ -483,6 +483,39 @@ with tempfile.TemporaryDirectory() as tmp:
     screen3_track = next(t for t in w._tracks["screen"] if t.entry.name == screen3.name)
     check("the viewer's tracked Track switched to the new one", w._viewer_track is screen3_track)
 
+    # -- TODO `27cd3ad`: the viewer's own load jumps the queue, ahead of
+    # already-pending background work (duration probing/thumbnailing) --
+    w._viewer_track = None  # force the next call below to take the full-load path
+    # Every viewer-load job submitted earlier in this test went through
+    # a *mocked* set_file() (set_file_calls), which never emits the real
+    # load_finished signal that would otherwise release its own queue
+    # slot -- those slots are still "active" from this queue's own point
+    # of view. Reset to a clean, known baseline before testing the
+    # queue's own ordering behavior directly.
+    w._media_queue._active = 0
+    w._media_queue._pending = []
+    for i in range(w._media_queue._max_concurrent):
+        w._media_queue.submit(lambda i=i: None)  # fills every real slot with inert background filler jobs
+    check("the queue is now fully busy", w._media_queue._active == w._media_queue._max_concurrent)
+    filler_pending_calls = []
+    w._media_queue.submit(lambda: filler_pending_calls.append(1))  # queued behind, default (non-priority) order
+    check("a plain background job queues behind, not started", filler_pending_calls == [] and len(w._media_queue._pending) == 1)
+    set_file_calls.clear()
+    priority_row = module.DetailRow("screen", screen3.name, "", "", path=screen3, track=screen3_track)
+    w._load_row_into_viewer(priority_row, screen3_query_ms, reseek_only=False)
+    check(
+        "the viewer's own load is queued too -- every real slot is still busy",
+        set_file_calls == [] and len(w._media_queue._pending) == 2,
+    )
+    w._media_queue.release()
+    check(
+        "releasing a slot starts the viewer's own load first, ahead of the earlier-queued background job",
+        set_file_calls == [(screen3, screen3.name, "screen")] and filler_pending_calls == [],
+    )
+    for _ in range(5):  # drains every remaining filler/viewer job back to idle
+        w._media_queue.release()
+    check("the queue is idle again afterward", w._media_queue._active == 0 and w._media_queue._pending == [])
+
     # "Sync Timeline": the opposite direction -- the viewer's own current
     # position moves the timeline (the track's own start plus the
     # viewer-reported local position).
@@ -658,6 +691,25 @@ with tempfile.TemporaryDirectory() as tmp:
     check("every slot is eventually freed", jq._active == 0)
     jq.release()
     check("releasing with nothing active doesn't go negative or raise", jq._active == 0)
+
+    # -- TODO `27cd3ad`: submit(..., priority=True) jumps the pending list --
+    jq2 = module._MediaJobQueue(1)  # a single slot keeps every job but the first pending
+    priority_calls = []
+    jq2.submit(lambda: priority_calls.append("background-0"))
+    jq2.submit(lambda: priority_calls.append("background-1"))
+    jq2.submit(lambda: priority_calls.append("background-2"))
+    check("background jobs beyond the single slot wait their turn", len(jq2._pending) == 2)
+    jq2.submit(lambda: priority_calls.append("viewer"), priority=True)
+    check("a priority job jumps to the front of the pending list", priority_calls == ["background-0"] and len(jq2._pending) == 3)
+    jq2.release()  # frees background-0's slot -- the priority job should start next, not background-1
+    check("the priority job starts before any background job still waiting", priority_calls == ["background-0", "viewer"])
+    jq2.release()
+    jq2.release()
+    jq2.release()
+    check(
+        "the background jobs still all eventually run, just after the priority one",
+        priority_calls == ["background-0", "viewer", "background-1", "background-2"],
+    )
 
     # -- desk.video_thumbnail.build_argv (pure, no subprocess) --------------
     argv = video_thumbnail.build_argv("/usr/bin/python3", "/some/video.mp4", "/some/out", "thumb", [100, 2500, 4800])

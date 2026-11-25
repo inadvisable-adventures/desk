@@ -6,6 +6,48 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
+27cd3ad. COMPLETED: Video Timeline widget, two more changes requested
+   directly by the user, following on from TODO `dd10108`. (1) The
+   embedded viewer's own file-open job should jump to the front of
+   `_MediaJobQueue`'s pending list, ahead of background duration
+   -probing/thumbnail-capture jobs already queued -- the user is
+   actively waiting on it, those aren't. (2) Longer audio files should
+   be shown (both the ruler's own waveform bars and the embedded
+   viewer's) at a lower level of detail -- it's not possible to show
+   20 minutes of fine waveform detail in a small, fixed pixel space
+   anyway, and reading a long file's entire raw PCM data just to
+   produce a low-res preview is wasteful.
+
+   [planned: video-timeline-queue-priority-and-waveform-detail-cap.md (COMPLETED)]
+
+   COMPLETED 2026-11-24: `_MediaJobQueue.submit(..., priority=True)`
+   inserts at the front of the pending list instead of the back;
+   `_load_row_into_viewer`'s own file-open job is the only caller that
+   passes it. `desk.audio_waveform.compute_peaks` (shared by this
+   widget's own ruler bars and `desk_widgets/recordings/widget.py`)
+   now caps how many frames it actually *reads* per bucket
+   (`_MAX_FRAMES_PER_BUCKET = 4096`, a `wave.setpos()` seek past the
+   rest instead of reading and discarding it) rather than reading a
+   bucket's own full span, which grows unboundedly with the file's own
+   length for a fixed bucket count -- a 20-minute recording's own
+   bucket would otherwise be tens of thousands of frames, ~100 MB of
+   raw PCM read-and-unpacked just to produce a few hundred output
+   floats. A short file (every existing fixture) never hits the cap at
+   all, so this is fully backward compatible; only a file long enough
+   for its own bucket span to exceed the cap gets the lower-detail
+   treatment.
+   Tests: new `verify_audio_waveform.py` (12 checks: basic
+   correctness, graceful `None` cases, multi-channel de-interleaving,
+   and the capped-read behavior proven directly -- a synthetic file
+   with a quiet leading window and a loud tail *within the same
+   bucket* confirms only the leading window is ever examined).
+   `verify_video_timeline_widget.py` grew from 158 to 167 (the
+   priority-queue ordering, both in isolation and through
+   `_load_row_into_viewer` itself). Full `tests/verify/` suite (273
+   non-`disabled_` scripts, +1 for the new file) re-run clean.
+   **Live verification not done** -- same reasoning as TODO `dd10108`'s
+   own Status section.
+
 dd10108. COMPLETED: Video Timeline widget, six related changes
    requested directly by the user. (1) Load previews/metadata async in
    a throttled queue, max four at a time, with placeholders shown

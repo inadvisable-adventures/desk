@@ -368,15 +368,27 @@ class _MediaJobQueue:
     in flight at once. Whatever started a job is responsible for
     calling `release()` itself once that job is actually finished --
     success, failure, or its own timeout -- there's no way for this
-    queue to know that on its own."""
+    queue to know that on its own.
+
+    `submit(..., priority=True)` (TODO `27cd3ad`) jumps straight to
+    the front of the pending list instead of the back -- for the
+    viewer's own file-open jobs, which the user is actively waiting on
+    right now, ahead of background duration-probing/thumbnail jobs
+    that might already have dozens queued (e.g. a project with many
+    recordings, each one's probe queued on first `refresh()`). Doesn't
+    preempt a job that's already *running* -- only reorders among
+    those still waiting for a free slot."""
 
     def __init__(self, max_concurrent: int) -> None:
         self._max_concurrent = max_concurrent
         self._active = 0
         self._pending: list = []
 
-    def submit(self, start) -> None:
-        self._pending.append(start)
+    def submit(self, start, *, priority: bool = False) -> None:
+        if priority:
+            self._pending.insert(0, start)
+        else:
+            self._pending.append(start)
         self._pump()
 
     def release(self) -> None:
@@ -2074,7 +2086,9 @@ class VideoTimelineWidget(QWidget):
         `dd10108`'s own plan for why transcripts stay sync/direct)
         goes through `self._media_queue` the same way probing/
         thumbnailing already do, since opening a `QMediaPlayer` here
-        draws on the exact same budget. `self._viewer_track` is only
+        draws on the exact same budget -- `priority=True` (TODO
+        `27cd3ad`), since this is what the user is actively waiting on
+        right now, not background enrichment. `self._viewer_track` is only
         updated once the queued job actually starts (inside the
         closure below), not at submit time -- so a timeline move that
         lands while a load is still queued correctly sees "nothing of
@@ -2101,7 +2115,10 @@ class VideoTimelineWidget(QWidget):
                     self._viewer_track = track
                     self._viewer.set_file(path, label, kind, pos)
 
-                self._media_queue.submit(_start)
+                # priority=True (TODO `27cd3ad`): the user is actively
+                # waiting to see this file now, ahead of whatever
+                # background probing/thumbnailing already queued.
+                self._media_queue.submit(_start, priority=True)
         else:
             self._viewer.clear(f"No media file for {TRACK_LABELS[r.kind]} at this time.")
             self._viewer_track = None
