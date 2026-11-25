@@ -1,6 +1,7 @@
 import asyncio
 from http.cookies import SimpleCookie
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket
@@ -18,6 +19,7 @@ from desk.server.credentials import CredentialRegistry
 from desk.file_type_registry import FILE_TYPE_REGISTRY_UPDATED_EVENT
 from desk.hmsvc import HmsvcManager, service_name_from_caller_id
 from desk import transcript_pool
+from desk import media_metadata
 from desk.recorder_service import RecorderError, RecorderService
 from desk.installed_jobs import INSTALLED_JOB_RUN_TIMEOUT_SECONDS
 from desk.shell.bridge import GuiBridge
@@ -172,6 +174,12 @@ class RecorderStartRequest(BaseModel):
 
 class RecorderStopRequest(BaseModel):
     feature: str
+
+
+class MetadataSetRequest(BaseModel):
+    path: str
+    tags: dict[str, Any]
+    filesize: int | None = None
 
 
 class CloseWidgetRequest(BaseModel):
@@ -950,6 +958,29 @@ def create_app(
         else:
             records, next_offset = transcript_pool.read_records(pool, session, max(offset, 0))
         return {"segments": [transcript_pool.segment_dict(r) for r in records], "next_offset": next_offset}
+
+    # --- media metadata (TODO c8a362c): `<file>.deskmetadata` tags. Untyped on purpose:
+    # any JSON value under any non-empty tag name; see tempui-media-metadata.md.
+
+    @app.get("/api/bridge/metadata/get")
+    async def metadata_get(
+        path: str,
+        filesize: int | None = None,
+        widget: WidgetInfo = Depends(require_caller("metadata")),
+    ):
+        desk_dir = await _current_desk_directory()
+        try:
+            return await asyncio.to_thread(media_metadata.get, path, desk_dir, filesize)
+        except media_metadata.MetadataError as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.post("/api/bridge/metadata/set")
+    async def metadata_set(body: MetadataSetRequest, widget: WidgetInfo = Depends(require_caller("metadata"))):
+        desk_dir = await _current_desk_directory()
+        try:
+            return await asyncio.to_thread(media_metadata.set_tags, body.path, body.tags, desk_dir, body.filesize)
+        except media_metadata.MetadataError as e:
+            raise HTTPException(400, str(e)) from e
 
     # --- hmsvc (TODO e75b165) -- Desk-hosted microservices. The manager
     # is plain thread-safe Python, so these run directly on the request

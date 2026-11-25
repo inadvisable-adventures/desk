@@ -71,12 +71,31 @@ def probe_audio(path: str) -> dict:
     return {"duration": duration, "has_audio": has_audio}
 
 
+def _read_frame0_ms(path: str) -> int | None:
+    """The first-frame time DeskRecorder recorded for `path`: the `recording` tag's `frame0_ms` in
+    the adjacent `<path>.deskmetadata` file (format: tempui-media-metadata.md -- read directly,
+    since this job runs in its own environment without `desk` importable; staleness is
+    ignored because a start time stays true however the file was later rewritten), else the
+    legacy `<path>.frame0_ms` file older recordings have."""
+    try:
+        value = json.loads(Path(f"{path}.deskmetadata").read_text(encoding="utf-8"))["tags"]["recording"]["frame0_ms"]
+        if isinstance(value, (int, float)):
+            return int(value)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        return int(Path(f"{path}.frame0_ms").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
 def recording_start_epoch_ms(path: str) -> int:
     """Epoch ms of frame 0 of the video at `path`, for lining up the
     transcript's own wall-clock timestamps against it.
 
     DeskRecorder (src/desk/recorder_app/features.py's `VideoFeature`)
-    writes a `<path>.frame0_ms` sidecar containing the real, measured
+    writes (as the `recording` metadata tag in `<path>.deskmetadata`; older
+    recordings have a `<path>.frame0_ms` file) the real, measured
     wall-clock moment its first frame actually reached the capture
     session's `QVideoSink` -- the same session the `QMediaRecorder` is
     encoding, so this is as close to "frame 0" as this process gets to
@@ -91,12 +110,9 @@ def recording_start_epoch_ms(path: str) -> int:
     between "record() called" and "first frame actually captured" that
     this guess cannot see, which is exactly the gap that made burned-in
     captions drift out of sync with the words that produced them."""
-    sidecar = Path(f"{path}.frame0_ms")
-    if sidecar.is_file():
-        try:
-            return int(sidecar.read_text(encoding="utf-8").strip())
-        except (ValueError, OSError):
-            pass  # fall through to the guess below
+    recorded = _read_frame0_ms(path)
+    if recorded is not None:
+        return recorded
     stat = Path(path).stat()
     birth = getattr(stat, "st_birthtime", None)
     return round((birth if birth is not None else stat.st_mtime) * 1000)

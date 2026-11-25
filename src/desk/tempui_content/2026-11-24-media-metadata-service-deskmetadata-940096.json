@@ -1,0 +1,7 @@
+[
+  {
+    "tag": "Media metadata service (.deskmetadata) #940096",
+    "monthstamp": "11 2026",
+    "description": "- New media metadata service: tags (audio/video/image format, `recording` start time, `transcript`, `key-terms`...) stored in a `<file>.deskmetadata` JSON sidecar next to a media file (or under `.desk_temp/metadata/` when it is not writable), with the media file's size as the staleness check. Use it from html widgets with the new `metadata` capability (`desk.metadata.get`/`set`), from Python with `desk.media_metadata`, and from agents with `desk_get_metadata`/`desk_set_metadata`. Tag values are untyped. Format and the standard tags: `tempui-media-metadata.md`.\n- DeskRecorder now records `recording`, `audio` and `video` tags instead of a `<file>.frame0_ms` file (old ones are still read).\n"
+  }
+]

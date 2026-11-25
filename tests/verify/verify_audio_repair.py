@@ -82,7 +82,18 @@ with tempfile.TemporaryDirectory() as tmp:
         audio_repair.true_sample_rate(path3)
         check("a missing sidecar raises RepairError", False)
     except audio_repair.RepairError as e:
-        check("a missing sidecar raises RepairError", "frame0_ms" in str(e))
+        check("a missing sidecar raises RepairError", "start time" in str(e))
+
+    # --- the start time may come from the `recording` metadata tag instead of the legacy file ---
+    from desk import media_metadata
+
+    path3b = tmp / "audio-c2.wav"
+    _write_wav(path3b, rate=44100, nframes=1000)
+    media_metadata.set_tags(path3b, {"recording": {"frame0_ms": int((time.time() - 1.0) * 1000)}})
+    try:
+        check("the recording tag is accepted as the start time", audio_repair.true_sample_rate(path3b) in (500, 8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000))
+    except audio_repair.RepairError:
+        check("the recording tag is accepted as the start time", False)
 
     # --- empty recording (0 frames) ---
     path4 = tmp / "audio-d.wav"

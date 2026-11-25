@@ -24,6 +24,8 @@ import shutil
 import wave
 from pathlib import Path
 
+from desk import media_metadata
+
 # Rates a real audio device is actually likely to be running at. The
 # repaired rate is snapped to the nearest of these rather than
 # whatever (measurement-noisy) number the raw math below produces,
@@ -42,13 +44,9 @@ def true_sample_rate(path: Path) -> int:
     mislabeling bug in the first place -- snapped to the nearest
     standard rate. Raises `RepairError` if that measurement isn't
     possible (no sidecar, or an empty/zero-duration recording)."""
-    sidecar = Path(f"{path}.frame0_ms")
-    if not sidecar.is_file():
-        raise RepairError(f"no {sidecar.name} next to it -- can't tell how long it actually took to record")
-    try:
-        start_ms = int(sidecar.read_text(encoding="utf-8").strip())
-    except (ValueError, OSError) as e:
-        raise RepairError(f"couldn't read {sidecar.name}: {e}") from e
+    start_ms = media_metadata.recording_frame0_ms(path)
+    if start_ms is None:
+        raise RepairError(f"no recording start time recorded for {path.name} -- can't tell how long it actually took to record")
     try:
         with wave.open(str(path), "rb") as wav:
             nframes = wav.getnframes()
@@ -96,4 +94,12 @@ def repair_sample_rate(path: Path) -> tuple[int, int]:
         raise RepairError(f"couldn't write the repaired file: {e}") from e
     finally:
         tmp_path.unlink(missing_ok=True)
+    # The header changed but the size did not, so the staleness check can't notice: correct the tag by hand.
+    try:
+        media_metadata.set_tags(path, {"audio": {
+            "format": "wav", "sample_rate": new_rate, "channels": nchannels, "sample_width": sampwidth,
+            "duration_ms": round(len(frames) // (nchannels * sampwidth) * 1000 / new_rate),
+        }})
+    except media_metadata.MetadataError:
+        pass
     return old_rate, new_rate

@@ -33,6 +33,13 @@ A `Qt.WindowType.Popup`/`ToolTip` window opened from embedded content:
   the long-lived container's side with `desk.shell.qt_utils.deferred`. Never use a `QTimer` closure over the
   popup.
 
+## Attaching information to a media file
+
+Use `desk.media_metadata` (`get`, `set_tags`, `get_tag`) -- the `<file>.deskmetadata` sidecar service -- rather
+than writing your own sidecar file, cache or probe-on-every-load for a media file's duration, format, start time,
+transcript or key terms. It handles the read-only-media fallback location and filesize staleness for you. Format
+and standard tags: `src/desk/tempui_content/tempui-media-metadata.md`.
+
 ## Verifying UI placement
 
 A passing offscreen test, or Qt's own geometry getters agreeing with what you requested, is not evidence that

@@ -42,7 +42,7 @@ from PyQt6.QtGui import QColor, QFontMetrics, QImage, QPainter  # noqa: E402
 from PyQt6.QtMultimedia import QMediaPlayer  # noqa: E402
 from PyQt6.QtWidgets import QHBoxLayout, QInputDialog, QLabel, QPushButton, QVBoxLayout, QWidget  # noqa: E402
 
-from desk import recording_catalog, transcript_pool, video_sessions  # noqa: E402
+from desk import media_metadata, recording_catalog, transcript_pool, video_sessions  # noqa: E402
 from desk.geometry import fit_rect  # noqa: E402
 from desk.recorder_service import RecorderError, RecorderService  # noqa: E402
 from desk.shell import current_context  # noqa: E402
@@ -112,7 +112,7 @@ _ALL_SESSIONS_LABEL = "(All recordings)"
 
 def effective_start_ms(entry: "recording_catalog.Entry") -> tuple[int, bool]:
     """(start_ms, is_exact) for a screen/camera/audio file entry. Exact
-    when a `<path>.frame0_ms` sidecar exists --
+    when a ``recording` metadata tag (or, for older recordings, a `<path>.frame0_ms` sidecar) exists --
     `desk.recorder_app.features`' own record of the epoch-ms wall-clock
     moment the first real frame/sample arrived, the same thing
     `desk.audio_repair` already trusts over file mtime for the same
@@ -127,13 +127,35 @@ def effective_start_ms(entry: "recording_catalog.Entry") -> tuple[int, bool]:
     earliest segment's `start_ms`, always exact, resolved directly from
     its segments rather than through this helper."""
     assert entry.kind in FILE_KINDS, f"effective_start_ms is only for file entries, got {entry.kind!r}"
-    sidecar = Path(f"{entry.path}.frame0_ms")
-    if sidecar.is_file():
-        try:
-            return int(sidecar.read_text().strip()), True
-        except (OSError, ValueError):
-            pass
+    recorded = media_metadata.recording_frame0_ms(entry.path)
+    if recorded is not None:
+        return recorded, True
     return entry.timestamp_ms, False
+
+
+def _duration_tag_name(entry) -> str:
+    return "audio" if entry.kind == "audio" else "video"
+
+
+def _cached_duration_ms(entry) -> int | None:
+    """A fresh (same filesize) `audio`/`video` metadata tag's `duration_ms`, so a known
+    recording is never probed again -- probing opens a QMediaPlayer, the very thing that
+    deadlocks in bulk (see _MAX_CONCURRENT_PROBES)."""
+    tag = media_metadata.get_tag(entry.path, _duration_tag_name(entry))
+    if isinstance(tag, dict) and isinstance(tag.get("duration_ms"), (int, float)) and tag["duration_ms"] > 0:
+        return int(tag["duration_ms"])
+    return None
+
+
+def _store_duration_ms(entry, duration_ms: int) -> None:
+    name = _duration_tag_name(entry)
+    existing = media_metadata.get_tag(entry.path, name)
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    merged["duration_ms"] = int(duration_ms)
+    try:
+        media_metadata.set_tags(entry.path, {name: merged})
+    except media_metadata.MetadataError:
+        pass  # a cache; failing to write it only means probing again next time
 
 
 @dataclass
@@ -273,6 +295,10 @@ def _compute_waveform_peaks(path: Path, bucket_count: int) -> list[float] | None
             continue
         peaks.append(max(abs(s) for s in chunk) / 32768.0)
     return peaks
+
+
+_MAX_CONCURRENT_PROBES = 4
+_PROBE_TIMEOUT_MS = 8000
 
 
 class _TimelineRuler(QWidget):
@@ -634,6 +660,8 @@ class VideoTimelineWidget(QWidget):
         # only a genuinely new entry gets a fresh probing QMediaPlayer.
         self._cache: dict[tuple, Track] = {}
         self._duration_players: dict[tuple, QMediaPlayer] = {}
+        # Probes waiting for a free slot (see _MAX_CONCURRENT_PROBES).
+        self._pending_probes: list[tuple[tuple, Track, object]] = []
         self._tracks: dict[str, list[Track]] = {kind: [] for kind in TRACK_KINDS}
         self._query_ms: int | None = None
         # Sessions (TODO 9a5c105): shared, project-level data
@@ -774,10 +802,12 @@ class VideoTimelineWidget(QWidget):
         for key in list(self._cache):
             if key not in seen_keys:
                 del self._cache[key]
+                self._pending_probes = [p for p in self._pending_probes if p[0] != key]
                 player = self._duration_players.pop(key, None)
                 if player is not None:
                     player.stop()
                     player.deleteLater()
+        self._pump_probes()
         active_session = self._find_session(self._active_session_id)
         if active_session is not None:
             tracks = {kind: [t for t in lst if _track_overlaps_session(t, active_session)] for kind, lst in tracks.items()}
@@ -797,18 +827,40 @@ class VideoTimelineWidget(QWidget):
     def _build_file_track(self, entry, key: tuple) -> Track:
         start_ms, is_exact = effective_start_ms(entry)
         track = Track(kind=entry.kind, entry=entry, start_ms=start_ms, is_exact=is_exact)
-        # No QAudioOutput anywhere: this widget never plays audible
-        # sound, and -- as of this pass -- no QVideoSink either, so
-        # Track.thumbnail is never actually populated in production
-        # (see _on_thumbnail_frame's own docstring for why that
-        # coordination logic still exists, unreachable, rather than
-        # being deleted). Only durationChanged is wired up.
-        player = QMediaPlayer(self)
-        player.durationChanged.connect(lambda duration_ms, k=key, tr=track: self._on_duration_known(k, tr, duration_ms))
-        player.errorOccurred.connect(lambda error, message, name=entry.name: self._on_player_error(name, error, message))
-        player.setSource(QUrl.fromLocalFile(str(entry.path)))
-        self._duration_players[key] = player
+        cached = _cached_duration_ms(entry)
+        if cached is not None:
+            track.end_ms = track.start_ms + cached
+            return track
+        self._pending_probes.append((key, track, entry))
+        self._pump_probes()
         return track
+
+    def _pump_probes(self) -> None:
+        """Start queued duration probes, at most _MAX_CONCURRENT_PROBES
+        at a time. Opening dozens of `QMediaPlayer`s at once deadlocks the
+        whole app inside AVFoundation (confirmed: ~30 simultaneous probes
+        froze Desk on load, main thread stuck in `-[AVAsset metadata]`)."""
+        while self._pending_probes and len(self._duration_players) < _MAX_CONCURRENT_PROBES:
+            key, track, entry = self._pending_probes.pop(0)
+            # No QAudioOutput anywhere: this widget never plays audible
+            # sound, and no QVideoSink either (see _on_thumbnail_frame's
+            # docstring). Only durationChanged is wired up.
+            player = QMediaPlayer(self)
+            player.durationChanged.connect(lambda duration_ms, k=key, tr=track: self._on_duration_known(k, tr, duration_ms))
+            player.errorOccurred.connect(lambda error, message, k=key, name=entry.name: self._on_player_error(k, name, error, message))
+            self._duration_players[key] = player
+            # An in-progress recording may never report either way; don't let
+            # it hold a slot forever.
+            QTimer.singleShot(_PROBE_TIMEOUT_MS, lambda k=key, p=player: self._release_probe(k, p))
+            player.setSource(QUrl.fromLocalFile(str(entry.path)))
+
+    def _release_probe(self, key: tuple, player) -> None:
+        if self._duration_players.get(key) is not player:
+            return
+        del self._duration_players[key]
+        player.stop()
+        player.deleteLater()
+        self._pump_probes()
 
     def _on_thumbnail_frame(self, key: tuple, track: Track, frame, sink, player) -> None:
         """Not currently connected to anything live (TODO 73bf5ee) --
@@ -859,14 +911,19 @@ class VideoTimelineWidget(QWidget):
         if player is not None:
             player.stop()
             player.deleteLater()
+        self._pump_probes()
         if duration_ms <= 0:
             return  # leave it permanently "measuring…" -- see _on_player_error
         track.end_ms = track.start_ms + duration_ms
+        _store_duration_ms(track.entry, duration_ms)
         self._ruler.set_tracks(self._tracks)
         self._update_readout()
 
-    def _on_player_error(self, name: str, error, message: str) -> None:
+    def _on_player_error(self, key: tuple, name: str, error, message: str) -> None:
         if error != QMediaPlayer.Error.NoError:
+            player = self._duration_players.get(key)
+            if player is not None:
+                self._release_probe(key, player)
             # Expected and already documented (LEARNINGS.md) for an
             # in-progress recording (no moov atom yet) -- leave the
             # track permanently "measuring…" rather than treating this

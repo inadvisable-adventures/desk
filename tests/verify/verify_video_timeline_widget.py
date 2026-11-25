@@ -665,6 +665,21 @@ print("REPRO_SURVIVED")
         result.returncode == 0 and "REPRO_SURVIVED" in result.stdout,
     )
 
+# -- Many recordings must not open many QMediaPlayers at once (opening ~30
+# at once deadlocked Desk on load, inside AVFoundation's AVAsset.metadata).
+with tempfile.TemporaryDirectory() as d:
+    w = module.build()
+    class _E:
+        def __init__(self, i):
+            self.name = f"x{i}.wav"; self.path = Path(d) / self.name; self.kind = "audio"; self.timestamp_ms = 1000; self.session = None
+    for i in range(40):
+        w._build_file_track(_E(i), ("audio", f"x{i}.wav", None))
+    check("probe players are capped at _MAX_CONCURRENT_PROBES", len(w._duration_players) <= module._MAX_CONCURRENT_PROBES)
+    check("the rest wait in a queue", len(w._pending_probes) >= 40 - module._MAX_CONCURRENT_PROBES)
+    first = next(iter(w._duration_players))
+    w._on_duration_known(first, w._cache.get(first) or module.Track(kind="audio", entry=_E(0), start_ms=0, is_exact=False), 1000)
+    check("a finished probe frees a slot for a queued one", len(w._duration_players) == module._MAX_CONCURRENT_PROBES and first not in w._duration_players)
+
 print()
 print(f"{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

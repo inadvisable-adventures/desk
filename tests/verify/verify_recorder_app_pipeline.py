@@ -116,7 +116,10 @@ with tempfile.TemporaryDirectory() as tmp:
             check("audio stops on request", wait_for(lambda: service.feature_status("audio")["state"] == "idle", 10))
             check("a real microphone produced a WAV file",
                   bool(audio_path) and Path(audio_path).is_file() and Path(audio_path).stat().st_size > 44)
-            check("the audio recording got a frame0_ms sidecar", Path(f"{audio_path}.frame0_ms").is_file())
+            from desk import media_metadata
+            meta = media_metadata.get(audio_path)
+            check("the audio recording got a recording tag with its start time", isinstance(meta["tags"].get("recording", {}).get("frame0_ms"), int))
+            check("...and, once finalised, a fresh audio format tag", meta["stale"] is False and meta["tags"].get("audio", {}).get("format") == "wav" and meta["tags"]["audio"]["duration_ms"] > 0)
         else:
             check("audio fails on its own with a reason (no microphone available here)",
                   r5["state"] in ("error", "denied") and r5["detail"])

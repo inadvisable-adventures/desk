@@ -6,6 +6,15 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
+c8a362c. COMPLETED: Generic media metadata service. Every media file may have a `<name>.deskmetadata` JSON sidecar
+   (`{filename, filesize, tags}`), placed next to the file when that location is writable with room to
+   spare, otherwise at `.desk_temp/metadata/<hash of the absolute directory>/<name>.deskmetadata`. The
+   stored filesize is the staleness check. One module (`desk.media_metadata`) is the preferred way for
+   Python code; the same get/set is exposed as MCP tools and a `desk.metadata.*` Bridge API (capability
+   `metadata`). Tags are untyped at the API. A new tempui doc specifies the format and the
+   Desk-standard tags. Migrates the `.frame0_ms` sidecars (recording start) and Video Timeline's
+   duration probing (cached as tags, which also avoids probing at all on reload). [planned: media-metadata-service.md]
+
 9a5c105. COMPLETED: Video timeline widget: introduce "sessions" -- named, user-designated time
    ranges over the recording timeline, shared project-level data (not tied to one
    widget instance), with tools in the widget to create/update/rename/delete a

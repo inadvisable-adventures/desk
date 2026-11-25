@@ -35,7 +35,7 @@ from PyQt6.QtMultimedia import (
 )
 from PyQt6.QtGui import QGuiApplication
 
-from desk import transcript_pool
+from desk import media_metadata, transcript_pool
 from desk.recorder_app import permissions
 from desk.recorder_app.segmenter import SAMPLE_RATE, Job, UtteranceSegmenter
 from desk.recorder_app.transcriber import Phrase, Transcriber
@@ -412,7 +412,7 @@ class VideoFeature(Feature):
             # output, since this app and that job never run at the same
             # time and share no other channel.
             self._first_frame_ms = int(time.time() * 1000)
-            self._write_frame0_sidecar()
+            self._write_metadata()
         now = time.monotonic()
         if self._last_frame and now - self._last_frame > 0.1:
             self._stalls += 1  # a gap of over 100 ms between frames: a visible hitch
@@ -421,12 +421,16 @@ class VideoFeature(Feature):
             self._last_preview_sent = now
             self._send_preview(frame)
 
-    def _write_frame0_sidecar(self) -> None:
-        """Best-effort: a missing sidecar just means whoever composites
-        this recording falls back to the birthtime guess."""
+    def _write_metadata(self, extra: dict | None = None) -> None:
+        """Best-effort (TODO c8a362c): the `recording` tag carries the first-frame time, which
+        whoever composites this recording needs; without it they fall back to the birthtime
+        guess. Written at the first frame (survives a crash, though by then the size is stale)
+        and again, with the format, once the file is finalised."""
+        tags = {"recording": {"frame0_ms": self._first_frame_ms}}
+        tags.update(extra or {})
         try:
-            Path(f"{self._path}.frame0_ms").write_text(str(self._first_frame_ms), encoding="utf-8")
-        except OSError:
+            media_metadata.set_tags(self._path, tags)
+        except media_metadata.MetadataError:
             pass
 
     def _send_preview(self, frame) -> None:
@@ -488,7 +492,13 @@ class VideoFeature(Feature):
         self._finalize_timer.start(10000)
 
     def _finish_stop(self) -> None:
+        duration_ms = int(self._recorder.duration()) if self._recorder is not None else 0
         self._teardown()
+        if self._first_frame_ms is not None and Path(self._path).exists():
+            self._write_metadata({"video": {
+                "container": "mp4", "video_codec": "h264", "audio_codec": "aac" if self._wants_audio() else None,
+                "duration_ms": duration_ms,
+            }})
         self.state = "idle"
         self.send("stopped", self.name, self._path if Path(self._path).exists() else "-")
 
@@ -629,8 +639,8 @@ class AudioFeature(Feature):
     like it's dropping samples").
 
     Timestamped the same way `VideoFeature`'s `frame0_ms` sidecar is: the
-    wall-clock moment real audio data actually first arrives, written to
-    `<path>.frame0_ms`, not the (earlier, approximate) moment
+    wall-clock moment real audio data actually first arrives, written as the
+    `recording` metadata tag (TODO c8a362c), not the (earlier, approximate) moment
     `QAudioSource.start()` merely returns -- see that method's own
     docstring and `compositor.py`'s `recording_start_epoch_ms`, which
     reads either kind of sidecar the same way.
@@ -778,7 +788,7 @@ class AudioFeature(Feature):
             return
         if self._first_sample_ms is None:
             self._first_sample_ms = int(time.time() * 1000)
-            self._write_frame0_sidecar()
+            self._write_metadata()
         samples = _decode_to_mono_float32(data, self._input_format)
         if len(samples) == 0:
             return
@@ -798,12 +808,24 @@ class AudioFeature(Feature):
         level = min(1.0, float(np.sqrt(np.mean(samples * samples))) * 4.0)  # RMS runs quiet; a flat gain reads better
         self.send("level", self.name, f"{level:.3f}")
 
-    def _write_frame0_sidecar(self) -> None:
-        """Best-effort: a missing sidecar just means whoever composites
-        this recording falls back to its birthtime guess."""
+    def _write_metadata(self, final: bool = False) -> None:
+        """Best-effort (TODO c8a362c); see VideoFeature._write_metadata. `final` adds the
+        `audio` format tag once the WAV is closed."""
+        tags: dict = {"recording": {"frame0_ms": self._first_sample_ms}}
+        if final:
+            try:
+                with wave.open(self._path, "rb") as wav:
+                    rate = wav.getframerate()
+                    tags["audio"] = {
+                        "format": "wav", "sample_rate": rate, "channels": wav.getnchannels(),
+                        "sample_width": wav.getsampwidth(),
+                        "duration_ms": round(wav.getnframes() * 1000 / rate) if rate else 0,
+                    }
+            except (wave.Error, OSError, EOFError):
+                pass
         try:
-            Path(f"{self._path}.frame0_ms").write_text(str(self._first_sample_ms), encoding="utf-8")
-        except OSError:
+            media_metadata.set_tags(self._path, tags)
+        except media_metadata.MetadataError:
             pass
 
     def _on_source_error(self, message: str) -> None:
@@ -820,6 +842,8 @@ class AudioFeature(Feature):
             return
         self.set_state("stopping")
         self._teardown()
+        if self._first_sample_ms is not None and Path(self._path).exists():
+            self._write_metadata(final=True)
         self.state = "idle"
         self.send("stopped", self.name, self._path if Path(self._path).exists() else "-")
 
