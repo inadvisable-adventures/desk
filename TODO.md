@@ -6,6 +6,58 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
+5b2daf2. Video Timeline widget, four bugs filed together directly by
+   the user, investigate all before fixing any: (a) selecting a word/
+   phrase in the transcript (not just a bare click) should sync the
+   same way clicking it does -- for now, the earliest time among what's
+   selected is the point to sync to. (b) clicking different points in
+   the transcript doesn't always move the playhead in a reasonable
+   direction. (c) clicking on/near a peak in a waveform doesn't always
+   sync to that point -- sometimes noticeably off. (d) the viewer's own
+   slider doesn't seem scaled properly; it moves off the end.
+
+   [planned: video-timeline-viewer-sync-bugs-investigation.md]
+
+   Investigated 2026-11-25 (no fixes applied yet -- see the plan's own
+   Status section for why): (b) is CONFIRMED and reproduced directly
+   (no GUI needed) -- `_TranscriptToken` ranges are inclusive at both
+   ends (`start_ms <= ms <= end_ms`), so two tokens that touch at a
+   shared boundary timestamp (common for continuous speech -- whisper's
+   own adjacent sub-chunks) both match that `ms`; `next()`'s first
+   -match-wins semantics always resolves the tie toward the *earlier*
+   token regardless of which one was actually clicked, so the
+   highlight silently snaps backward once `_sync_viewer_to_query`'s own
+   `highlight_at(ms)` round-trips through `VideoTimelineWidget
+   ._on_query`. (a) is a real feature gap, not a hidden bug:
+   `_ClickableTranscriptView` only overrides `mousePressEvent` (the
+   press *point*); nothing listens for an actual selection (drag,
+   double-click-to-select-word, Shift+Arrow), so selecting a phrase
+   today does nothing beyond whatever the initial press point already
+   triggered. (c) and (d) have plausible, well-reasoned root-cause
+   candidates from code reading but need live/visual confirmation,
+   not just headless reasoning, before committing to a fix:
+   (c) a waveform bucket's drawn peak reflects the loudest sample
+   found anywhere across that bucket's own time span, but is drawn
+   (and seeks to) that bucket's *start*, not the true timestamp of
+   the loud moment within it -- for a long/zoomed-out file where each
+   bucket spans a meaningfully long span, clicking a visually-tall
+   peak can seek noticeably earlier than the sound it represents; this
+   is a resolution/granularity property of the bucketed representation,
+   not a coordinate-math bug (the pixel<->ms mapping itself checked out
+   exactly consistent between painting and click handling).
+   (d) the leading candidate is the native-control-under-canvas-zoom
+   desync category this project has already hit and documented before
+   (`LEARNINGS.md`'s combo-box investigation; `python-widget-conventions
+   .md`'s warning that a native `QComboBox`/`QTreeView` misbehaves
+   embedded in the Workspace Canvas's own zoom) -- `QSlider` is the one
+   still-native (not custom-painted) control in this viewer, unlike
+   `_WaveformView`/`_TimelineRuler`, which already sidestep this by
+   painting themselves. TODO `dd10108`'s own recent `setMaximumHeight
+   (18)` (to fix a *different* complaint, the handle's circular part
+   being obscured) is a plausible aggravating factor -- shrinking a
+   native control's own height can change how its style renders the
+   handle -- but likely not the sole cause on its own.
+
 27cd3ad. COMPLETED: Video Timeline widget, two more changes requested
    directly by the user, following on from TODO `dd10108`. (1) The
    embedded viewer's own file-open job should jump to the front of
