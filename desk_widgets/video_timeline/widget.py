@@ -33,8 +33,6 @@ import os
 os.environ.setdefault("QT_MEDIA_BACKEND", "darwin")
 
 import logging  # noqa: E402
-import struct  # noqa: E402
-import wave  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -55,7 +53,7 @@ from PyQt6.QtWidgets import (  # noqa: E402
     QWidget,
 )
 
-from desk import media_metadata, recording_catalog, transcript_pool, video_sessions  # noqa: E402
+from desk import audio_waveform, media_metadata, recording_catalog, transcript_pool, video_sessions  # noqa: E402
 from desk.geometry import fit_rect  # noqa: E402
 from desk.recorder_service import RecorderError, RecorderService  # noqa: E402
 from desk.shell import current_context  # noqa: E402
@@ -269,45 +267,14 @@ def _nice_tick_interval_ms(view_span_ms: int) -> int:
     return _TICK_INTERVALS_MS[-1]
 
 
-def _compute_waveform_peaks(path: Path, bucket_count: int) -> list[float] | None:
-    """Peak amplitude (0..1) per bucket, downsampled from the file's
-    own raw PCM frames -- "approximated, low-res" per the user's own
-    wording, so a cheap peak-per-bucket scan is enough; no need for an
-    actual spectral/RMS analysis. Plain `wave` (stdlib, already a
-    dependency elsewhere here -- `desk.audio_repair`/
-    `desk.recorder_app.features`) reads it directly: every recording
-    `desk.recorder_app.features.AudioFeature` writes is 16-bit PCM, the
-    only format handled here. `None` (not an exception) for anything
-    that doesn't parse that way or has no frames -- callers fall back
-    to the plain color-fill bar, the same graceful-degradation posture
-    `effective_start_ms`'s own sidecar fallback already uses."""
-    try:
-        with wave.open(str(path), "rb") as handle:
-            if handle.getsampwidth() != 2:
-                return None
-            channels = handle.getnchannels()
-            n_frames = handle.getnframes()
-            if n_frames <= 0:
-                return None
-            raw = handle.readframes(n_frames)
-    except (OSError, wave.Error, EOFError):
-        return None
-    sample_count = len(raw) // 2
-    if sample_count <= 0:
-        return None
-    samples = struct.unpack(f"<{sample_count}h", raw[: sample_count * 2])
-    if channels > 1:
-        samples = samples[::channels]  # one channel only -- "low-res" extends to this too
-    if not samples:
-        return None
-    bucket_size = max(1, len(samples) // max(1, bucket_count))
-    peaks = []
-    for i in range(0, len(samples), bucket_size):
-        chunk = samples[i : i + bucket_size]
-        if not chunk:
-            continue
-        peaks.append(max(abs(s) for s in chunk) / 32768.0)
-    return peaks
+# Moved to desk.audio_waveform (TODO 67fb7cd) so
+# desk_widgets/recordings/widget.py can share this logic instead of a
+# third hand-rolled copy -- same precedent `recording_catalog`'s own
+# docstring describes for Entry/scan (also extracted from
+# `recordings/widget.py`, for this widget, TODO 9493c8d). Kept as an
+# alias here so the rest of this module (and this file's own verify
+# script, which still calls it by this name) needs no further change.
+_compute_waveform_peaks = audio_waveform.compute_peaks
 
 
 _MAX_CONCURRENT_PROBES = 4

@@ -6,6 +6,47 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
+67fb7cd. COMPLETED: Recordings widget (`desk_widgets/recordings/widget.py`): three
+   changes requested directly by the user. (1) Show a full waveform
+   (not a short window) with a playback cursor for audio-file previews,
+   instead of just a bare slider. (2) The current video/audio frame
+   should stay visible while paused -- root-caused to the periodic
+   `refresh()` (every `REFRESH_INTERVAL_MS`) re-selecting the
+   already-current row, which falls into the same `setSource()`/
+   `clear()` path as a genuinely new selection, resetting playback to
+   position 0 and blanking the video frame roughly every 10s even while
+   paused. (3) Don't reset to the start every ~10s (same root cause as
+   (2)) -- playback should run uninterrupted until the user explicitly
+   pauses -- and allow live playhead dragging (today the slider only
+   seeks on release, not while being dragged). Prioritized to the top.
+
+   [planned: recordings-widget-waveform-and-live-playhead.md (COMPLETED)]
+
+   COMPLETED 2026-11-24: `_show_entry()` now short-circuits when the
+   newly-selected `Entry` is value-equal (frozen-dataclass `==`,
+   including `timestamp_ms`) to `self._current` -- fixing the periodic
+   `refresh()` resetting playback and blanking a paused frame every
+   ~10s (items 2 and 3's first half). Added `_WaveformView` (full-file
+   peak waveform + position cursor, mouse press/drag seeks live) and a
+   `_media_stack` that swaps it in for audio / `_VideoSurface` for
+   video (item 1); `desk.audio_waveform.compute_peaks` extracted from
+   `video_timeline/widget.py`'s own private `_compute_waveform_peaks`
+   (now an alias) so both widgets share it, same precedent as
+   `recording_catalog`'s own `Entry`/`scan`. The slider's own
+   `sliderMoved` and the waveform's `seek_requested` both now call
+   `setPosition()` live while dragging, not just on release (item 3's
+   second half). Did not add any new frame-capture trick for the
+   never-yet-played initial black state -- tried verifying a lower-risk
+   `setSource()`+`setPosition(0)` idea directly first, found the
+   headless probe inconclusive (new `LEARNINGS.md` entry), and left it
+   out rather than ship something unverified next to this exact
+   codebase's own documented `QMediaPlayer`/`QVideoSink` segfault
+   history.
+   Tests: `verify_recordings_widget.py` grew from 27 to 38 checks; full
+   `tests/verify/` suite (272 non-`disabled_` scripts) re-run clean.
+   **Live verification not done** -- see the plan's Status section; ask
+   the user to exercise the widget directly.
+
 a28aa17. COMPLETED: Video timeline widget: the readout's clickable file link (TODO `73bf5ee`)
    didn't surface a preview for the user live. Replace it with a taller
    bottom area split in half -- a metadata table (left) of what's active
