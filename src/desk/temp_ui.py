@@ -324,6 +324,10 @@ And [tempui-widget-logs.md](./tempui-widget-logs.md) -- the `log` Bridge
 capability and its `desk_list_widget_logs`/`desk_query_widget_log` MCP
 tools, for letting an agent query what a widget has been doing; also not
 a dropped-file keyword.
+And [tempui-media-metadata.md](./tempui-media-metadata.md) -- the
+`<file>.deskmetadata` tag sidecar for media files (duration, format,
+transcript, key terms), via `desk.metadata.*` / `desk_get_metadata` /
+`desk_set_metadata`; also not a dropped-file keyword.
 And [tempui-docked-widgets.md](./tempui-docked-widgets.md) -- the docked
 sidebar: `desk_dock_widget`/`desk_undock_widget`/`desk_list_docked_widgets`
 MCP tools for putting a `kind: "python"` widget in a panel outside the
