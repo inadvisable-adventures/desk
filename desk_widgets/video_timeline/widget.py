@@ -36,8 +36,8 @@ import logging  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from PyQt6.QtCore import QRectF, QSizeF, Qt, QTimer, QUrl, pyqtSignal  # noqa: E402
-from PyQt6.QtGui import QColor, QFontMetrics, QImage, QPainter  # noqa: E402
+from PyQt6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, QUrl, pyqtSignal  # noqa: E402
+from PyQt6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPen  # noqa: E402
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink  # noqa: E402
 from PyQt6.QtWidgets import (  # noqa: E402
     QAbstractItemView,
@@ -47,6 +47,7 @@ from PyQt6.QtWidgets import (  # noqa: E402
     QLabel,
     QPushButton,
     QSlider,
+    QStackedLayout,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -115,6 +116,16 @@ _PREVIEW_MIN_WIDTH_PX = 40
 # per the user's own wording; no need for more detail than the bar
 # itself can actually show.
 _WAVEFORM_PX_PER_BUCKET = 2
+# A fixed bucket count for `_DetailMediaViewer`'s own waveform (TODO
+# 67fb7cd) -- unlike the timeline bar's `_WAVEFORM_PX_PER_BUCKET`
+# above (computed lazily once a bar's real on-screen width is known at
+# paint time), the detail viewer computes peaks once, in
+# `_on_detail_row_selected`, before its waveform pane is necessarily
+# laid out to its final size; `_WaveformView.paintEvent` divides
+# whatever width it has by `len(peaks)`, so any fixed count just
+# stretches to fit. Same value and reasoning as
+# `desk_widgets/recordings/widget.py`'s own constant of the same name.
+_WAVEFORM_BUCKET_COUNT = 400
 # The session picker's own "no filter" sentinel row (TODO 9a5c105);
 # its userData is always None, matching _active_session_id's own
 # "None means no session active" convention.
@@ -669,6 +680,82 @@ class _VideoSurface(QWidget):
         painter.drawImage(target, self._image)
 
 
+class _WaveformView(QWidget):
+    """`_DetailMediaViewer`'s own audio preview surface, parallel to
+    `_VideoSurface` above (TODO `67fb7cd`): the *whole* selected
+    recording's waveform, painted from `desk.audio_waveform
+    .compute_peaks`'s peak-per-bucket data, plus a vertical line
+    marking the current playback position. Pressing or dragging
+    anywhere here seeks there immediately (`seek_requested`, emitted
+    continuously while the mouse button is held, not just on
+    release) -- same live-playhead-dragging behavior
+    `_DetailMediaViewer` also wires up for its existing `QSlider`.
+    Duplicated from `desk_widgets/recordings/widget.py`'s own
+    `_WaveformView` rather than imported -- see `_VideoSurface`'s own
+    docstring above for why that's the established shape here."""
+
+    seek_requested = pyqtSignal(int)  # position in ms
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self._peaks: list[float] | None = None
+        self._duration_ms = 0
+        self._position_ms = 0
+
+    def set_peaks(self, peaks: "list[float] | None") -> None:
+        self._peaks = peaks
+        self.update()
+
+    def set_duration(self, duration_ms: int) -> None:
+        self._duration_ms = max(0, duration_ms)
+        self.update()
+
+    def set_position(self, position_ms: int) -> None:
+        self._position_ms = max(0, position_ms)
+        self.update()
+
+    def clear(self) -> None:
+        self._peaks = None
+        self._duration_ms = 0
+        self._position_ms = 0
+        self.update()
+
+    def _ms_at_x(self, x: float) -> int:
+        if self._duration_ms <= 0 or self.width() <= 0:
+            return 0
+        fraction = min(1.0, max(0.0, x / self.width()))
+        return round(fraction * self._duration_ms)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._duration_ms > 0:
+            self.seek_requested.emit(self._ms_at_x(event.position().x()))
+
+    def mouseMoveEvent(self, event) -> None:
+        if event.buttons() & Qt.MouseButton.LeftButton and self._duration_ms > 0:
+            self.seek_requested.emit(self._ms_at_x(event.position().x()))
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), Qt.GlobalColor.black)
+        width, height = self.width(), self.height()
+        mid_y = height / 2
+        if self._peaks:
+            painter.setPen(QPen(Qt.GlobalColor.green, 1))
+            bucket_width = width / len(self._peaks)
+            for i, peak in enumerate(self._peaks):
+                x = i * bucket_width
+                half_height = max(1.0, peak * mid_y)
+                painter.drawLine(QPointF(x, mid_y - half_height), QPointF(x, mid_y + half_height))
+        elif self._duration_ms > 0:
+            painter.setPen(Qt.GlobalColor.gray)
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "(no waveform available)")
+        if self._duration_ms > 0:
+            x = (self._position_ms / self._duration_ms) * width
+            painter.setPen(QPen(Qt.GlobalColor.red, 2))
+            painter.drawLine(QPointF(x, 0), QPointF(x, height))
+
+
 class _DetailMediaViewer(QWidget):
     """Plays whichever file-kind recording is currently selected in the
     detail table beside it (TODO `a28aa17`) -- replaces the old
@@ -687,11 +774,32 @@ class _DetailMediaViewer(QWidget):
     rather than importing is this project's established shape.
     Loads a newly-selected file paused, matching how the old
     link-click hand-off never autoplayed either -- picking a different
-    row to glance at shouldn't start audio playing out of nowhere."""
+    row to glance at shouldn't start audio playing out of nowhere.
+
+    Same two enhancements as `desk_widgets/recordings/widget.py`'s own
+    media preview (TODO `67fb7cd`): a full-file waveform with a
+    playback cursor for an audio row's own file (`_media_stack` swaps
+    in `_WaveformView` for `_VideoSurface`), and live playhead dragging
+    (the slider's `sliderMoved`, and the waveform's own
+    `seek_requested`, both seek immediately instead of only on
+    release). This widget's own periodic `refresh()` already didn't
+    suffer the Recordings widget's "resets every ~10s" bug --
+    `_set_detail_rows`'s `blockSignals` around restoring the selected
+    row means a routine rebuild never re-fires `_on_detail_row_selected`
+    in the first place -- so there's no equivalent root-cause fix
+    needed here."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._surface = _VideoSurface()
+        self._waveform_view = _WaveformView()
+        self._waveform_view.seek_requested.connect(self._on_seek_requested)
+        self._media_stack = QStackedLayout()
+        self._media_stack.addWidget(self._surface)  # index 0
+        self._media_stack.addWidget(self._waveform_view)  # index 1
+        media_visual = QWidget()
+        media_visual.setLayout(self._media_stack)
+
         self._player = QMediaPlayer(self)
         self._audio_output = QAudioOutput(self)
         self._player.setVideoSink(self._surface.sink)
@@ -714,6 +822,7 @@ class _DetailMediaViewer(QWidget):
         self._slider.setRange(0, 0)
         self._slider.setEnabled(False)
         self._slider.sliderPressed.connect(self._on_slider_pressed)
+        self._slider.sliderMoved.connect(self._on_seek_requested)  # live seek while dragging
         self._slider.sliderReleased.connect(self._on_slider_released)
 
         self._time_label = QLabel("0:00 / 0:00")
@@ -727,7 +836,7 @@ class _DetailMediaViewer(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._name_label)
-        layout.addWidget(self._surface, 1)
+        layout.addWidget(media_visual, 1)
         layout.addLayout(transport)
 
         # Capture resources, not self -- same defensive posture as the
@@ -741,21 +850,29 @@ class _DetailMediaViewer(QWidget):
 
         self.destroyed.connect(_teardown)
 
-    def set_file(self, path: Path, label: str) -> None:
+    def set_file(self, path: Path, label: str, kind: str) -> None:
         if not path.is_file():
             self.clear(f"`{label}` no longer exists.")
             return
         self._player.stop()
         self._surface.clear()
+        self._waveform_view.clear()
         self._player.setSource(QUrl.fromLocalFile(str(path)))
         self._name_label.setText(label)
         self._play_button.setEnabled(True)
         self._slider.setEnabled(True)
+        if kind == "audio":
+            self._media_stack.setCurrentIndex(1)
+            self._waveform_view.set_peaks(audio_waveform.compute_peaks(path, _WAVEFORM_BUCKET_COUNT))
+        else:
+            self._media_stack.setCurrentIndex(0)
 
     def clear(self, message: str = "Select a row to view its recording.") -> None:
         self._player.stop()
         self._player.setSource(QUrl())
         self._surface.clear()
+        self._waveform_view.clear()
+        self._media_stack.setCurrentIndex(0)
         self._name_label.setText(message)
         self._play_button.setEnabled(False)
         self._slider.setEnabled(False)
@@ -773,11 +890,13 @@ class _DetailMediaViewer(QWidget):
 
     def _on_duration_changed(self, duration_ms: int) -> None:
         self._slider.setRange(0, duration_ms)
+        self._waveform_view.set_duration(duration_ms)
         self._update_time_label()
 
     def _on_position_changed(self, position_ms: int) -> None:
         if not self._slider_being_dragged:
             self._slider.setValue(position_ms)
+        self._waveform_view.set_position(position_ms)
         self._update_time_label()
 
     def _update_time_label(self) -> None:
@@ -789,6 +908,16 @@ class _DetailMediaViewer(QWidget):
     def _on_slider_released(self) -> None:
         self._slider_being_dragged = False
         self._player.setPosition(self._slider.value())
+
+    def _on_seek_requested(self, position_ms: int) -> None:
+        """Live playhead dragging (TODO 67fb7cd): the slider's own
+        `sliderMoved` (fired continuously while dragging, unlike
+        `sliderReleased`) and `_WaveformView.seek_requested` (pressing
+        or dragging anywhere on the waveform) both land here and seek
+        immediately, so the video frame / waveform cursor / time label
+        all track the drag live instead of only jumping once on
+        release."""
+        self._player.setPosition(position_ms)
 
     def _on_error(self, error: QMediaPlayer.Error, error_string: str) -> None:
         if error != QMediaPlayer.Error.NoError:
@@ -1351,7 +1480,7 @@ class VideoTimelineWidget(QWidget):
             return
         kind, path = self._detail_paths[row]
         if path is not None:
-            self._viewer.set_file(path, self._detail_table.item(row, 1).text())
+            self._viewer.set_file(path, self._detail_table.item(row, 1).text(), kind)
         else:
             self._viewer.clear(f"No media file for {TRACK_LABELS[kind]} at this time.")
 

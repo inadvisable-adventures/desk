@@ -6,6 +6,38 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
+2d6f8bd. COMPLETED: Video Timeline widget's embedded detail viewer
+   (`_DetailMediaViewer`, TODO `a28aa17`): requested directly by the
+   user to get "similar functionality" to what TODO `67fb7cd` just
+   added to the Recordings widget -- a full-file audio waveform with a
+   playback cursor in place of a blank area for an audio row, and live
+   playhead dragging (the slider only seeked on release before).
+   Unlike the Recordings widget, this one's periodic `refresh()`
+   doesn't need a root-cause fix for a reset-every-~10s bug --
+   `_set_detail_rows` already restores the selected row with
+   `blockSignals`, so a routine table rebuild never re-fires
+   `_on_detail_row_selected` in the first place.
+
+   [planned: video-timeline-detail-viewer-waveform-and-live-playhead.md (COMPLETED)]
+
+   COMPLETED 2026-11-24: Duplicated `_WaveformView` from
+   `desk_widgets/recordings/widget.py` into `video_timeline/widget.py`
+   (same "duplicate the small Qt widget class, share only the non-Qt
+   `desk.audio_waveform.compute_peaks` logic" shape `_VideoSurface`
+   already uses across three widgets). `_DetailMediaViewer` gained a
+   `_media_stack` swapping it in for `_VideoSurface` on an audio row's
+   `set_file()` (now takes the row's `kind` too) and wired
+   `sliderMoved`/`seek_requested` to a live `setPosition()` seek, same
+   as the Recordings widget's own fix.
+   Tests: `verify_video_timeline_widget.py` grew from 101 to 111 checks
+   (waveform display on `set_file`, media-stack page selection by
+   kind, signal wiring, `_WaveformView._ms_at_x` math) -- the existing
+   `set_file` mock in the row-selection tests updated for the new
+   `kind` argument. Full `tests/verify/` suite (272 non-`disabled_`
+   scripts) re-run clean.
+   **Live verification not done** -- same reasoning as TODO `67fb7cd`'s
+   own Status section (a canvas interaction only the user can make).
+
 67fb7cd. COMPLETED: Recordings widget (`desk_widgets/recordings/widget.py`): three
    changes requested directly by the user. (1) Show a full waveform
    (not a short window) with a playback cursor for audio-file previews,

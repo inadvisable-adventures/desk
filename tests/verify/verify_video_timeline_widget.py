@@ -385,11 +385,11 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a matched file-kind recording's name appears in the Details column", _detail_cell(w, "screen", 1) == screen1.name)
 
     set_file_calls = []
-    w._viewer.set_file = lambda path, label: set_file_calls.append((path, label))
+    w._viewer.set_file = lambda path, label, kind: set_file_calls.append((path, label, kind))
     _select_detail_row(w, "screen")
     check(
         "selecting the screen row loads its file into the embedded viewer",
-        set_file_calls == [(screen1, screen1.name)],
+        set_file_calls == [(screen1, screen1.name, "screen")],
     )
 
     clear_calls = []
@@ -405,7 +405,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # repopulates every 10s --
     set_file_calls.clear()
     _select_detail_row(w, "screen")
-    check("re-selecting the screen row loads it again", set_file_calls == [(screen1, screen1.name)])
+    check("re-selecting the screen row loads it again", set_file_calls == [(screen1, screen1.name, "screen")])
     set_file_calls.clear()
     row_before_refresh = w._detail_table.currentRow()
     w.refresh()
@@ -434,6 +434,31 @@ with tempfile.TemporaryDirectory() as tmp:
     bogus = recordings_dir / "bogus.wav"
     bogus.write_bytes(b"not actually a wav file")
     check("a malformed WAV's waveform is None, not an exception", module._compute_waveform_peaks(bogus, 10) is None)
+
+    # -- TODO 67fb7cd: the embedded detail viewer's own audio waveform +
+    # live playhead dragging, same as desk_widgets/recordings/widget.py --
+    viewer = module._DetailMediaViewer()
+    viewer.set_file(audio_path, audio_path.name, "audio")
+    check("selecting an audio file shows the waveform page", viewer._media_stack.currentIndex() == 1)
+    check("waveform peaks were computed for a real WAV", bool(viewer._waveform_view._peaks))
+    viewer.set_file(screen1, screen1.name, "screen")
+    check("selecting a video file shows the video-surface page", viewer._media_stack.currentIndex() == 0)
+    viewer.clear()
+    check("clearing resets back to the video-surface page", viewer._media_stack.currentIndex() == 0)
+
+    check("the slider's live-drag signal is wired up", viewer._slider.receivers(viewer._slider.sliderMoved) > 0)
+    check(
+        "the waveform's own drag-to-seek signal is wired up",
+        viewer._waveform_view.receivers(viewer._waveform_view.seek_requested) > 0,
+    )
+
+    wview = module._WaveformView()
+    wview.resize(200, 60)
+    check("with no duration set, position math degenerates to 0", wview._ms_at_x(50) == 0)
+    wview.set_duration(10_000)
+    check("the view's left edge maps to position 0", wview._ms_at_x(0) == 0)
+    check("the view's right edge maps to the full duration", wview._ms_at_x(200) == 10_000)
+    check("the view's midpoint maps to half the duration", wview._ms_at_x(100) == 5_000)
 
     # Waveform painting caches its result on the Track, not recomputed
     # every paint.
