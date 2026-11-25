@@ -276,13 +276,12 @@ with tempfile.TemporaryDirectory() as tmp:
     )
 
     transcript_calls = []
-    w._viewer.set_transcript = lambda segments, highlight, label: transcript_calls.append((segments, highlight, label))
+    w._viewer.set_transcript = lambda segments, ms, label: transcript_calls.append((segments, ms, label))
     _select_detail_row(w, "transcript")
     transcript_track = w._tracks["transcript"][0]
     check(
-        "selecting a transcript row with a covering phrase shows the whole transcript, highlighting it",
-        transcript_calls
-        == [(transcript_track.segments, transcript_track.segments[0], f"rec-1@{expected_phrase_start_text}")],
+        "selecting a transcript row with a covering phrase shows the whole transcript at the query ms",
+        transcript_calls == [(transcript_track.segments, w._query_ms, f"rec-1@{expected_phrase_start_text}")],
     )
     del w._viewer.set_transcript  # restore the real method for what follows
 
@@ -431,6 +430,66 @@ with tempfile.TemporaryDirectory() as tmp:
     check("the same row stays selected across a refresh() table rebuild", w._detail_table.currentRow() == row_before_refresh)
     check("a routine rebuild doesn't reload the still-selected file", set_file_calls == [])
 
+    # -- TODO 5c6110a: two-way timeline/viewer position sync ----------------
+    # Moving the timeline within the SAME recording's own span reseeks the
+    # viewer in place (no reload) -- the user's own "if the currently
+    # selected media file is the same file as the new timeline position,
+    # there should not be any change" (meaning: no *reload*; the position
+    # still moves).
+    seek_calls = []
+    w._viewer.seek_to = lambda ms: seek_calls.append(ms)
+    set_file_calls.clear()
+    nearby_ms = screen1_track.start_ms + 200  # still within screen1's own span
+    w._on_query(nearby_ms)
+    check(
+        "moving the timeline within the same recording's span reseeks, not reloads",
+        set_file_calls == [] and seek_calls == [nearby_ms - screen1_track.start_ms],
+    )
+    check("the viewer's tracked Track is unchanged", w._viewer_track is screen1_track)
+
+    # Moving the timeline to a point covered by a genuinely different
+    # recording reloads it. screen2 itself gets unlink()ed further down
+    # in this script (its own "deleted recording" test), so this needs
+    # its own fresh fixture -- screen3, a non-overlapping ~170s-later span.
+    screen3 = recordings_dir / "screen-20261122-100000.mp4"
+    exact_screen3_start = _touch_media(screen3, offset_s=-100, with_sidecar=True)
+    w.refresh()
+    screen3_key = ("screen", screen3.name, None)
+    w._on_duration_known(screen3_key, w._cache[screen3_key], 30_000)  # resolves end_ms, same as the other fixtures above
+
+    seek_calls.clear()
+    set_file_calls.clear()
+    screen3_query_ms = exact_screen3_start + 100
+    w._on_query(screen3_query_ms)
+    check(
+        "moving the timeline to a different recording's own span reloads it",
+        set_file_calls == [(screen3, screen3.name, "screen")],
+    )
+    screen3_track = next(t for t in w._tracks["screen"] if t.entry.name == screen3.name)
+    check("the viewer's tracked Track switched to the new one", w._viewer_track is screen3_track)
+
+    # "Sync Timeline": the opposite direction -- the viewer's own current
+    # position moves the timeline (the track's own start plus the
+    # viewer-reported local position).
+    w._viewer.current_position_ms = lambda: 12_345
+    w._on_viewer_sync_requested()
+    check(
+        "Sync Timeline moves the timeline to the track's start plus the viewer's own position",
+        w._query_ms == screen3_track.start_ms + 12_345,
+    )
+
+    # A transcript row has no single position to sync the timeline *from*.
+    seek_calls.clear()
+    w._viewer_track = w._tracks["transcript"][0]
+    w._on_viewer_sync_requested()
+    check("Sync Timeline is a no-op for a transcript row", w._query_ms == screen3_track.start_ms + 12_345)
+    w._viewer_track = screen3_track  # restore
+
+    # Clicking a transcript word/phrase moves the timeline too -- wired
+    # directly to _on_query, same as a ruler click or Sync Timeline.
+    w._viewer.playhead_time_requested.emit(seg_start + 1_500)
+    check("clicking a transcript word/phrase moves the timeline to its own time", w._query_ms == seg_start + 1_500)
+
     # Camera's track is mtime-approximate (no sidecar) -- its Start
     # column should carry the "~" marker the legend explains.
     w._query_ms = None
@@ -465,22 +524,68 @@ with tempfile.TemporaryDirectory() as tmp:
     viewer.clear()
     check("clearing resets back to the video-surface page", viewer._media_stack.currentIndex() == 0)
 
-    # TODO 67fb7cd: a transcript row has no file -- the viewer shows the
-    # *whole* session's text instead, with the queried phrase highlighted.
+    # -- TODO 5c6110a: Sync Timeline button + seek_to/current_position_ms --
+    viewer.set_file(audio_path, audio_path.name, "audio")
+    check("a loaded file enables the Sync Timeline button", viewer._sync_button.isEnabled())
+    check("current_position_ms reflects the player's own position", viewer.current_position_ms() == viewer._player.position())
+    viewer.seek_to(5_000)
+    check("seek_to doesn't raise", True)
+    sync_calls = []
+    viewer.sync_requested.connect(lambda: sync_calls.append(1))
+    viewer._sync_button.click()
+    check("clicking Sync Timeline emits sync_requested", sync_calls == [1])
+
+    # TODO 67fb7cd/5c6110a: a transcript row has no file -- the viewer
+    # shows the *whole* session's text instead, highlighted at
+    # word/phrase granularity (parts, falling back to the whole segment
+    # when a segment has none -- same rule segment_covering applies).
     seg_a = transcript_pool.Segment(session="s", seq=0, start_ms=0, end_ms=1_000, text="first phrase", final=True)
-    seg_b = transcript_pool.Segment(session="s", seq=1, start_ms=1_000, end_ms=2_000, text="second phrase", final=True)
-    viewer.set_transcript((seg_a, seg_b), seg_b, "s@00:00:01")
+    part_b1 = transcript_pool.Part(text="second", start_ms=1_000, end_ms=1_400)
+    part_b2 = transcript_pool.Part(text="phrase", start_ms=1_400, end_ms=2_000)
+    seg_b = transcript_pool.Segment(
+        session="s", seq=1, start_ms=1_000, end_ms=2_000, text="second phrase", final=True, parts=(part_b1, part_b2)
+    )
+    viewer.set_transcript((seg_a, seg_b), 1_500, "s@00:00:01")  # 1_500ms -> inside part_b2 ("phrase")
     check("selecting a transcript row shows the transcript page", viewer._media_stack.currentIndex() == 2)
+    check("a transcript disables the Sync Timeline button (no single position to sync from)", not viewer._sync_button.isEnabled())
     check("the viewer's label is the name@time passed in", viewer._name_label.text() == "s@00:00:01")
     check("playback controls are disabled for a transcript (nothing to play)", not viewer._play_button.isEnabled() and not viewer._slider.isEnabled())
     full_text = viewer._transcript_view.toPlainText()
     check("the full transcript (both phrases) is shown, not just the queried one", "first phrase" in full_text and "second phrase" in full_text)
-    check("exactly one line is highlighted (the queried phrase)", len(viewer._transcript_view.extraSelections()) == 1)
+    check("exactly one token is highlighted", len(viewer._transcript_view.extraSelections()) == 1)
     highlighted_text = viewer._transcript_view.extraSelections()[0].cursor.selectedText()
-    check("the highlighted line is the queried phrase, not the other one", "second phrase" in highlighted_text and "first phrase" not in highlighted_text)
+    check(
+        "word-level data (parts) highlights just the covering word, not the whole phrase",
+        highlighted_text == "phrase",
+    )
+
+    # Moving the highlight without rebuilding the text (a timeline move
+    # within the same already-loaded transcript).
+    tokens_before = viewer._tokens
+    playhead_calls = []
+    viewer.playhead_time_requested.connect(lambda ms: playhead_calls.append(ms))
+    viewer.highlight_at(200)  # within seg_a, which has no parts -- falls back to the whole segment
+    check("highlight_at doesn't rebuild the token list", viewer._tokens is tokens_before)
+    check(
+        "highlighting a point with no parts falls back to the whole segment",
+        viewer._transcript_view.extraSelections()[0].cursor.selectedText() == "first phrase",
+    )
+    check("highlight_at alone doesn't move the timeline", playhead_calls == [])
+
+    # Clicking a word selects it and reports its own absolute start time
+    # -- "clicking on a word... should select it and move the viewer
+    # playhead to it", per the user's own request.
+    first_token = viewer._tokens[0]
+    viewer._on_transcript_clicked(first_token.char_start)
+    check("clicking a word highlights it", viewer._transcript_view.extraSelections()[0].cursor.selectedText() == "first phrase")
+    check("clicking a word reports its own absolute start time", playhead_calls == [first_token.start_ms])
+    viewer._on_transcript_clicked(10_000)  # past the end of the text
+    check("clicking past the end of the text is a safe no-op, not an exception", True)
+
     viewer.clear()
     check("clearing drops the highlight", viewer._transcript_view.extraSelections() == [])
     check("clearing resets to the video-surface page even from the transcript page", viewer._media_stack.currentIndex() == 0)
+    check("clearing disables the Sync Timeline button", not viewer._sync_button.isEnabled())
 
     check("the slider's live-drag signal is wired up", viewer._slider.receivers(viewer._slider.sliderMoved) > 0)
     check(

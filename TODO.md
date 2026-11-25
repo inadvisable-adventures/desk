@@ -6,6 +6,56 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
+5c6110a. COMPLETED: Video Timeline widget: two-way timeline/viewer
+   position sync, requested directly by the user. (1) A "Sync
+   Timeline" button on the embedded player moves the *timeline*
+   position to match the viewer's own current playback position
+   (file-kind rows only -- a transcript has no single continuous
+   position to sync from). (2) The opposite direction: when the
+   timeline moves while a row is selected, the viewer's position
+   updates to match -- reseeking in place (no reload) if it's still
+   the same recording, loading whatever's newly active otherwise. (3)
+   Applies to transcripts too: "playback" is highlighting individual
+   words (`desk.transcript_pool.Segment.parts`) or whole phrases when
+   no finer data exists, and clicking a word/phrase selects it and
+   moves the timeline to its own time.
+
+   [planned: video-timeline-sync-button-and-two-way-position-sync.md (COMPLETED)]
+
+   COMPLETED 2026-11-24: `DetailRow` gained a `track: Track | None`
+   field (the active `Track` itself, file or transcript alike --
+   compared by identity, since it's long-lived/cached across
+   `refresh()`, to tell "still the same recording" from "a different
+   one"). New `VideoTimelineWidget._load_row_into_viewer(r, ms,
+   reseek_only=...)` is shared by `_on_detail_row_selected` (always a
+   full load, at the query point's own offset) and the new
+   `_sync_viewer_to_query` (called from `_on_query`; reseeks/
+   re-highlights in place when `r.track is self._viewer_track`,
+   otherwise loads). `_DetailMediaViewer` gained a "Sync Timeline"
+   button (`sync_requested`), `seek_to`/`current_position_ms`, and a
+   `_ClickableTranscriptView` (`position_clicked`, a character offset)
+   feeding a `_TranscriptToken` list built in `set_transcript` -- one
+   token per `Segment.parts` entry when any exist, the whole segment
+   otherwise (`segment_covering`'s own "prefer parts" rule, applied the
+   same way here). `highlight_at(ms)` moves the highlight without
+   rebuilding the text; clicking a token emits `playhead_time_requested`
+   with its own absolute start time. Both new signals carrying an
+   absolute ms are `pyqtSignal(object)`, not `pyqtSignal(int)` --
+   hit the exact 32-bit-wraparound bug `LEARNINGS.md` already
+   documents for `_TimelineRuler.query_requested` directly while
+   writing the first version of this (a test caught it: the emitted
+   `ms` silently wrapped to a small positive int), then fixed it the
+   same way that entry describes.
+   Tests: `verify_video_timeline_widget.py` grew from 120 to 139
+   checks (reseek-vs-reload on a timeline move within/outside the
+   current recording's span, Sync Timeline's math and transcript
+   no-op, word-level vs. whole-segment highlighting, click-to-select
+   reporting the right absolute time, the signal-type regression
+   itself). Full `tests/verify/` suite (272 non-`disabled_` scripts)
+   re-run clean.
+   **Live verification not done** -- same reasoning as TODO `67fb7cd`'s
+   own Status section.
+
 e16114d. COMPLETED: Video Timeline widget: redo how transcripts are
    shown, requested directly by the user. Conceptualize a transcript
    first as a single file, like every other kind, rather than strictly

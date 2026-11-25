@@ -233,7 +233,16 @@ class DetailRow:
     *whole* session's segments (for the viewer's full-transcript
     display) plus which one is active at the query point (for
     highlighting it there). A "(none)" row (nothing of this kind
-    active) carries neither."""
+    active) carries neither.
+
+    `track` (TODO `5c6110a`'s timeline/viewer position sync) is the
+    active `Track` itself, file-kind or transcript alike -- its own
+    `start_ms` is what a local player position (0-based, within the
+    file) needs added to become an absolute timeline ms, and comparing
+    it by identity (it's a long-lived object, cached across `refresh()`
+    in `VideoTimelineWidget._cache`) is how `_load_row_into_viewer`
+    tells "still the same recording, just reseek" from "a genuinely
+    different one, reload"."""
 
     kind: str
     details: str
@@ -242,6 +251,7 @@ class DetailRow:
     path: Path | None = None
     transcript_segments: tuple = field(default_factory=tuple)
     transcript_highlight: object = None
+    track: Track | None = None
 
 
 def _entry_key(entry: "recording_catalog.Entry") -> tuple:
@@ -798,6 +808,43 @@ class _WaveformView(QWidget):
             painter.drawLine(QPointF(x, 0), QPointF(x, height))
 
 
+@dataclass
+class _TranscriptToken:
+    """One clickable/highlightable unit of `_DetailMediaViewer`'s own
+    transcript text (TODO `5c6110a`): a `desk.transcript_pool.Part`
+    (one of whisper's own finer sub-chunks -- a word or a few words)
+    when a segment has any, the whole `Segment` otherwise -- same
+    "prefer parts, fall back to the whole segment" rule
+    `segment_covering` already applies for picking which segment is
+    active at all. `char_start`/`char_end` (into `_transcript_view`'s
+    plain-text document, `char_end` exclusive) is what a mouse click's
+    character offset is matched against; `start_ms`/`end_ms` is what a
+    timeline ms is matched against."""
+
+    start_ms: int
+    end_ms: int
+    char_start: int
+    char_end: int
+
+
+class _ClickableTranscriptView(QPlainTextEdit):
+    """`_DetailMediaViewer`'s own transcript pane: a plain `QPlainTextEdit`
+    except a left click anywhere reports the character offset under the
+    cursor, so `_DetailMediaViewer` can look up (and move the playhead
+    to) whichever word/phrase token that offset falls in (TODO
+    `5c6110a`) -- "clicking on a word... should select it and move the
+    viewer playhead to it", per the user's own request. A small,
+    local subclass rather than an event filter -- there's nothing else
+    for this view to do with a click."""
+
+    position_clicked = pyqtSignal(int)  # character offset into the document
+
+    def mousePressEvent(self, event) -> None:
+        super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.position_clicked.emit(self.cursorForPosition(event.position().toPoint()).position())
+
+
 class _DetailMediaViewer(QWidget):
     """Plays whichever file-kind recording is currently selected in the
     detail table beside it (TODO `a28aa17`) -- replaces the old
@@ -833,22 +880,47 @@ class _DetailMediaViewer(QWidget):
 
     A third `_media_stack` page, `_transcript_view`, handles a
     transcript row (`set_transcript`): there's no file to play, so
-    instead it shows the *whole* session's transcript text, with the
-    query point's own covering phrase highlighted (a `QTextEdit
-    .ExtraSelection` -- `LEARNINGS.md` notes `QPlainTextEdit
+    instead it shows the *whole* session's transcript text, with
+    whichever word/phrase token covers the given ms highlighted (a
+    `QTextEdit.ExtraSelection` -- `LEARNINGS.md` notes `QPlainTextEdit
     .setExtraSelections` takes that type, not a nonexistent
     `QPlainTextEdit.ExtraSelection`) and scrolled into view -- the same
     "conceptualize the transcript as a single file" revision (TODO
     `67fb7cd`) that changed how the ruler paints a transcript track and
-    how the detail table's own Details column names it."""
+    how the detail table's own Details column names it.
+
+    Two-way timeline/viewer position sync (TODO `5c6110a`), per the
+    user's own request: `sync_requested` (the "Sync Timeline" button,
+    file-kind rows only -- a transcript has no single continuous
+    "position" to sync from) and `playhead_time_requested` (clicking a
+    word/phrase in `_transcript_view`, carrying that token's own
+    absolute ms directly, since segment/part times already are
+    absolute) both ask `VideoTimelineWidget` to move the *timeline* to
+    match the viewer; the opposite direction (the timeline moving, so
+    the viewer should seek/highlight to match) is `seek_to`/
+    `highlight_at`, called externally rather than wired to a signal
+    here, since only the caller (`VideoTimelineWidget
+    ._load_row_into_viewer`) knows whether that's a reseek-in-place or
+    a full reload."""
+
+    sync_requested = pyqtSignal()
+    # object, not int: an absolute epoch-ms value here (unlike
+    # _WaveformView.seek_requested's own file-relative ms, which stays
+    # well within range) routinely exceeds the 32-bit C int pyqtSignal
+    # (int) silently wraps to instead of raising -- see LEARNINGS.md's
+    # own entry on this, and _TimelineRuler.query_requested's identical
+    # pyqtSignal(object) fix for the exact same reason.
+    playhead_time_requested = pyqtSignal(object)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._surface = _VideoSurface()
         self._waveform_view = _WaveformView()
         self._waveform_view.seek_requested.connect(self._on_seek_requested)
-        self._transcript_view = QPlainTextEdit()
+        self._transcript_view = _ClickableTranscriptView()
         self._transcript_view.setReadOnly(True)  # content, not a label: selectable so it can be copied
+        self._transcript_view.position_clicked.connect(self._on_transcript_clicked)
+        self._tokens: list[_TranscriptToken] = []
         self._media_stack = QStackedLayout()
         self._media_stack.addWidget(self._surface)  # index 0
         self._media_stack.addWidget(self._waveform_view)  # index 1
@@ -884,10 +956,15 @@ class _DetailMediaViewer(QWidget):
         self._time_label = QLabel("0:00 / 0:00")
         self._time_label.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
 
+        self._sync_button = QPushButton("Sync Timeline")
+        self._sync_button.setEnabled(False)
+        self._sync_button.clicked.connect(self.sync_requested)
+
         transport = QHBoxLayout()
         transport.addWidget(self._play_button)
         transport.addWidget(self._slider, 1)
         transport.addWidget(self._time_label)
+        transport.addWidget(self._sync_button)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -914,23 +991,47 @@ class _DetailMediaViewer(QWidget):
         self._surface.clear()
         self._waveform_view.clear()
         self._transcript_view.setExtraSelections([])
+        self._tokens = []
         self._player.setSource(QUrl.fromLocalFile(str(path)))
         self._name_label.setText(label)
         self._play_button.setEnabled(True)
         self._slider.setEnabled(True)
+        self._sync_button.setEnabled(True)  # a file has a position to sync the timeline from; a transcript doesn't
         if kind == "audio":
             self._media_stack.setCurrentIndex(1)
             self._waveform_view.set_peaks(audio_waveform.compute_peaks(path, _WAVEFORM_BUCKET_COUNT))
         else:
             self._media_stack.setCurrentIndex(0)
 
-    def set_transcript(self, segments: tuple, highlight, label: str) -> None:
+    def seek_to(self, position_ms: int) -> None:
+        """Seeks within the already-loaded file without reloading it
+        (TODO `5c6110a`) -- used when the timeline moves to a new point
+        within the SAME file already shown, as opposed to `set_file()`'s
+        full reload (new source, position reset to 0) for a genuinely
+        different one. Plain `setPosition()`, same already-proven-safe
+        operation the slider/waveform's own live-drag seeking already
+        relies on (TODO `67fb7cd`) -- see that TODO's own plan for why
+        this, and not a `play()`/`pause()` trick, is what's safe here."""
+        self._player.setPosition(max(0, position_ms))
+
+    def current_position_ms(self) -> int:
+        """The file's own current playback position -- what "Sync
+        Timeline" (TODO `5c6110a`) reports to `VideoTimelineWidget`,
+        which adds the track's own start to make it absolute."""
+        return self._player.position()
+
+    def set_transcript(self, segments: tuple, ms: int, label: str) -> None:
         """A transcript row has no file to play -- shows the *whole*
         session's own text instead (TODO `67fb7cd`), not just the one
-        phrase active at the query point, with `highlight` (a
-        `desk.transcript_pool.Segment`, one of `segments`) marked and
-        scrolled into view. Same per-line format as `desk_widgets/
-        recordings/widget.py`'s own `_load_transcript`."""
+        phrase active at the query point, as a sequence of
+        `_TranscriptToken`s (TODO `5c6110a`): one per `Segment.parts`
+        entry (a word or few words) when any exist, the whole `Segment`
+        otherwise -- same "prefer parts, fall back to the whole
+        segment" rule `segment_covering` already applies. Each
+        segment still gets its own timestamped line (same format as
+        `desk_widgets/recordings/widget.py`'s own `_load_transcript`),
+        tokens within it space-separated. `ms` is highlighted via
+        `highlight_at` once the text is in place."""
         self._player.stop()
         self._player.setSource(QUrl())
         self._surface.clear()
@@ -941,23 +1042,61 @@ class _DetailMediaViewer(QWidget):
         self._slider.setEnabled(False)
         self._slider.setRange(0, 0)
         self._time_label.setText("0:00 / 0:00")
-        lines = []
-        highlight_line = None
-        for i, segment in enumerate(segments):
-            if segment is highlight:
-                highlight_line = i
-            prefix = "" if segment.final else "~"
-            lines.append(f"[{format_time_iso(segment.start_ms)[11:19]}]{prefix} {segment.text}")
+        self._sync_button.setEnabled(False)  # no single continuous position to sync the timeline from
+        lines: list[str] = []
+        tokens: list[_TranscriptToken] = []
+        offset = 0
+        for segment in segments:
+            prefix = f"[{format_time_iso(segment.start_ms)[11:19]}]{'' if segment.final else '~'} "
+            line = prefix
+            units = segment.parts or (segment,)
+            for i, unit in enumerate(units):
+                if i:
+                    line += " "
+                char_start = offset + len(line)
+                line += unit.text
+                char_end = offset + len(line)
+                tokens.append(_TranscriptToken(unit.start_ms, unit.end_ms, char_start, char_end))
+            lines.append(line)
+            offset += len(line) + 1  # +1 for the "\n" `setPlainText` will join lines with
+        self._tokens = tokens
         self._transcript_view.setPlainText("\n".join(lines) if lines else "(empty transcript)")
-        if highlight_line is not None:
-            self._highlight_transcript_line(highlight_line)
-        else:
-            self._transcript_view.setExtraSelections([])
+        self.highlight_at(ms)
 
-    def _highlight_transcript_line(self, line_index: int) -> None:
-        block = self._transcript_view.document().findBlockByNumber(line_index)
-        cursor = QTextCursor(block)
-        cursor.select(QTextCursor.SelectionType.LineUnderCursor)
+    def highlight_at(self, ms: int) -> None:
+        """Moves the transcript highlight to whichever token (word,
+        phrase, or whole segment -- see `set_transcript`) covers `ms`,
+        without rebuilding the text itself (TODO `5c6110a`) -- the
+        timeline-move counterpart to a reseek, for a transcript: called
+        directly by `VideoTimelineWidget._load_row_into_viewer` when
+        the same transcript file is still loaded, so moving the
+        timeline only shifts which word is highlighted, not the whole
+        view."""
+        token = next((t for t in self._tokens if t.start_ms <= ms <= t.end_ms), None)
+        if token is None:
+            self._transcript_view.setExtraSelections([])
+            return
+        self._highlight_token(token)
+
+    def _token_at_char(self, char_offset: int) -> "_TranscriptToken | None":
+        return next((t for t in self._tokens if t.char_start <= char_offset < t.char_end), None)
+
+    def _on_transcript_clicked(self, char_offset: int) -> None:
+        """Clicking a word/phrase selects it and reports its own
+        absolute start time so `VideoTimelineWidget` can move the
+        timeline there too (TODO `5c6110a`) -- "clicking on a word...
+        should select it and move the viewer playhead to it", per the
+        user's own request."""
+        token = self._token_at_char(char_offset)
+        if token is None:
+            return
+        self._highlight_token(token)
+        self.playhead_time_requested.emit(token.start_ms)
+
+    def _highlight_token(self, token: "_TranscriptToken") -> None:
+        cursor = QTextCursor(self._transcript_view.document())
+        cursor.setPosition(token.char_start)
+        cursor.setPosition(token.char_end, QTextCursor.MoveMode.KeepAnchor)
         selection = QTextEdit.ExtraSelection()
         selection.cursor = cursor
         selection.format.setBackground(QColor(255, 230, 80, 90))
@@ -972,12 +1111,14 @@ class _DetailMediaViewer(QWidget):
         self._waveform_view.clear()
         self._transcript_view.clear()
         self._transcript_view.setExtraSelections([])
+        self._tokens = []
         self._media_stack.setCurrentIndex(0)
         self._name_label.setText(message)
         self._play_button.setEnabled(False)
         self._slider.setEnabled(False)
         self._slider.setRange(0, 0)
         self._time_label.setText("0:00 / 0:00")
+        self._sync_button.setEnabled(False)
 
     def _toggle_play(self) -> None:
         if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
@@ -1146,6 +1287,13 @@ class VideoTimelineWidget(QWidget):
 
         self._viewer = _DetailMediaViewer()
         self._viewer.setMinimumHeight(180)
+        self._viewer.sync_requested.connect(self._on_viewer_sync_requested)
+        self._viewer.playhead_time_requested.connect(self._on_query)
+        # The Track currently loaded into self._viewer (TODO `5c6110a`),
+        # or None -- see DetailRow.track's own docstring for why
+        # identity comparison against this is how a timeline move tells
+        # "still the same recording, just reseek" from "reload".
+        self._viewer_track: Track | None = None
 
         detail_row = QHBoxLayout()
         detail_row.addWidget(self._detail_table, 1)
@@ -1500,9 +1648,26 @@ class VideoTimelineWidget(QWidget):
         self._ruler.set_tool_mode(mode)
 
     def _on_query(self, ms: int) -> None:
+        """Moving the timeline -- a ruler click, the viewer's own
+        "Sync Timeline" button (`_on_viewer_sync_requested`), or a
+        transcript word/phrase click (`_viewer.playhead_time_requested`)
+        -- all land here (TODO `5c6110a`), so all three re-sync the
+        embedded viewer to the new point the same way."""
         self._query_ms = ms
         self._ruler.set_query(ms)
         self._update_detail_panel()
+        self._sync_viewer_to_query(ms)
+
+    def _on_viewer_sync_requested(self) -> None:
+        """"Sync Timeline" (TODO `5c6110a`): moves the *timeline* to
+        match the viewer's own current position -- the opposite
+        direction from `_on_query` syncing the viewer to the timeline.
+        Only meaningful for a file-kind row actually loaded (a
+        transcript has no single continuous "position"; the button is
+        disabled there -- see `_DetailMediaViewer.set_transcript`)."""
+        if self._viewer_track is None or self._viewer_track.kind == "transcript":
+            return
+        self._on_query(self._viewer_track.start_ms + self._viewer.current_position_ms())
 
     def _row_for_kind(self, kind: str, ms: int) -> DetailRow:
         """The `DetailRow` for whichever of `kind`'s tracks is active
@@ -1522,12 +1687,14 @@ class VideoTimelineWidget(QWidget):
                     duration = _format_duration(segment.end_ms - segment.start_ms)
                     start_text = format_time_iso(segment.start_ms)[11:19]
                     details = f"{track.entry.name}@{start_text}"
-                    return DetailRow(kind, details, start_text, duration, transcript_segments=track.segments, transcript_highlight=segment)
+                    return DetailRow(
+                        kind, details, start_text, duration, transcript_segments=track.segments, transcript_highlight=segment, track=track
+                    )
             elif track.end_ms is not None and track.start_ms <= ms <= track.end_ms:
                 duration = _format_duration(track.end_ms - track.start_ms)
                 approx = "~" if not track.is_exact else ""
                 start_text = approx + format_time_iso(track.start_ms)[11:19]
-                return DetailRow(kind, track.entry.name, start_text, duration, path=track.entry.path)
+                return DetailRow(kind, track.entry.name, start_text, duration, path=track.entry.path, track=track)
         return DetailRow(kind, "(none)", "", "")
 
     def _update_detail_panel(self) -> None:
@@ -1572,22 +1739,65 @@ class VideoTimelineWidget(QWidget):
         (TODO `a28aa17`, replacing the old clickable-file-link hand-off
         to a separate `video_player` instance, which didn't surface a
         preview for the user live) -- loads the row's file straight
-        into the embedded viewer beside the table. A transcript row
-        with a covering phrase shows the whole transcript instead,
-        highlighting it (TODO `67fb7cd`). A "(none)" row, or a
-        transcript row with nothing covering the query point, clears
-        the viewer with an explanatory message instead of silently
-        doing nothing."""
+        into the embedded viewer beside the table, at the current
+        query point's own position within it (TODO `5c6110a`) --
+        `self._query_ms`, or the very start if nothing's been queried
+        yet. A transcript row with a covering phrase shows the whole
+        transcript instead, highlighting it (TODO `67fb7cd`). A
+        "(none)" row, or a transcript row with nothing covering the
+        query point, clears the viewer with an explanatory message
+        instead of silently doing nothing. Always a full (re)load, even
+        if the row happens to already match what's loaded -- an
+        explicit row pick is a deliberate new selection, unlike a mere
+        timeline move (`_sync_viewer_to_query`, which reseeks in place
+        instead whenever possible)."""
         row = self._detail_table.currentRow()
         if row < 0 or row >= len(self._detail_rows):
             return
-        r = self._detail_rows[row]
-        if r.kind == "transcript" and r.transcript_highlight is not None:
-            self._viewer.set_transcript(r.transcript_segments, r.transcript_highlight, r.details)
-        elif r.path is not None:
-            self._viewer.set_file(r.path, r.details, r.kind)
+        ms = self._query_ms if self._query_ms is not None else 0
+        self._load_row_into_viewer(self._detail_rows[row], ms, reseek_only=False)
+
+    def _sync_viewer_to_query(self, ms: int) -> None:
+        """The other half of TODO `5c6110a`'s two-way sync: whenever
+        the timeline moves (`_on_query`), the currently-selected row
+        (if any) re-syncs the viewer to `ms` -- reseeking in place if
+        it's still the same recording (`_load_row_into_viewer`'s own
+        `reseek_only=True`, so e.g. a video already loaded and playing
+        just jumps position instead of restarting), or loading whatever
+        is newly active for that row's own kind otherwise."""
+        row = self._detail_table.currentRow()
+        if row < 0 or row >= len(self._detail_rows):
+            return
+        self._load_row_into_viewer(self._detail_rows[row], ms, reseek_only=True)
+
+    def _load_row_into_viewer(self, r: DetailRow, ms: int, *, reseek_only: bool) -> None:
+        """Shared by an explicit row pick (`reseek_only=False`, always
+        a full load) and a timeline move (`reseek_only=True`, a full
+        load only when `r.track` isn't already what's loaded -- see
+        `DetailRow.track`'s own docstring for why identity is the right
+        comparison). Either way, ends with the viewer positioned at
+        `ms`'s own equivalent point within the row's file/transcript."""
+        if r.kind == "transcript":
+            if r.track is None or r.transcript_highlight is None:
+                self._viewer.clear(f"No media file for {TRACK_LABELS[r.kind]} at this time.")
+                self._viewer_track = None
+                return
+            if reseek_only and r.track is self._viewer_track:
+                self._viewer.highlight_at(ms)
+            else:
+                self._viewer.set_transcript(r.transcript_segments, ms, r.details)
+                self._viewer_track = r.track
+        elif r.path is not None and r.track is not None:
+            local_ms = max(0, ms - r.track.start_ms)
+            if reseek_only and r.track is self._viewer_track:
+                self._viewer.seek_to(local_ms)
+            else:
+                self._viewer.set_file(r.path, r.details, r.kind)
+                self._viewer.seek_to(local_ms)
+                self._viewer_track = r.track
         else:
             self._viewer.clear(f"No media file for {TRACK_LABELS[r.kind]} at this time.")
+            self._viewer_track = None
 
     # -- widget-local storage: persist the view window, not any pick
     # (there isn't one anymore) -- restored after this widget's own
