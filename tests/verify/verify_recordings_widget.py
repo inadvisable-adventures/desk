@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import QApplication, QComboBox, QLabel  # noqa: E402
 
 app = QApplication(sys.argv)
 
+from desk import audio_waveform  # noqa: E402
 from desk import transcript_pool as pool  # noqa: E402
 from desk.recorder_service import RecorderService  # noqa: E402
 from desk.shell import current_context  # noqa: E402
@@ -217,9 +218,17 @@ with tempfile.TemporaryDirectory() as tmp:
     view.resize(200, 60)
     check("with no duration set, position math degenerates to 0", view._ms_at_x(50) == 0)
     view.set_duration(10_000)
-    check("the view's left edge maps to position 0", view._ms_at_x(0) == 0)
-    check("the view's right edge maps to the full duration", view._ms_at_x(200) == 10_000)
-    check("the view's midpoint maps to half the duration", view._ms_at_x(100) == 5_000)
+    check("with no peaks known, the view's left edge maps to position 0 (plain linear fallback)", view._ms_at_x(0) == 0)
+    check("...the right edge to the full duration", view._ms_at_x(200) == 10_000)
+    check("...and the midpoint to half the duration", view._ms_at_x(100) == 5_000)
+
+    # TODO 5b2daf2: once real peaks are known, a click snaps to the
+    # clicked bucket's own recorded offset_ms, not a linear
+    # interpolation -- "clicking on/near a peak... doesn't always
+    # result in syncing to that point", per the user's own report.
+    view.set_peaks([audio_waveform.Peak(0.5, 1234), audio_waveform.Peak(0.9, 8765)])
+    check("clicking in the first bucket's pixel column snaps to its own real peak offset, not a linear guess", view._ms_at_x(40) == 1234)
+    check("clicking in the second bucket's pixel column snaps to its own real peak offset", view._ms_at_x(150) == 8765)
 
     # an entry with no real WAV/sidecar behind it (the garbage-bytes
     # fixture from above) reports a clean error instead of raising

@@ -16,6 +16,7 @@ here.
 import struct
 import wave
 from pathlib import Path
+from typing import NamedTuple
 
 # A cap on how many frames are actually *read* per bucket (TODO
 # `27cd3ad`), independent of how many frames a bucket spans. Without
@@ -31,12 +32,30 @@ from pathlib import Path
 _MAX_FRAMES_PER_BUCKET = 4096
 
 
-def compute_peaks(path: Path, bucket_count: int) -> list[float] | None:
-    """Peak amplitude (0..1) per bucket, downsampled from the file's
-    own raw PCM frames -- an approximated, low-res waveform, not an
-    actual spectral/RMS analysis: a cheap peak-per-bucket scan is
-    enough for a timeline bar or a preview-pane waveform. Plain `wave`
-    (stdlib, already a dependency elsewhere -- `desk.audio_repair`/
+class Peak(NamedTuple):
+    """One bucket's own result from `compute_peaks` (TODO `5b2daf2`):
+    `value` (0..1) is the loudest sample found, `offset_ms` is *where*
+    in the file (absolute ms from the start) that sample actually is
+    -- not the bucket's own nominal start. A caller that draws/seeks
+    using `offset_ms` instead of the bucket's index lands exactly on
+    the sample that produced `value`, rather than on that bucket's
+    start, which can be meaningfully earlier for a bucket spanning a
+    long real-world duration. Replaces a bare `float` (TODO `67fb7cd`'s
+    original shape) for exactly this reason -- see
+    `desk_widgets/video_timeline/widget.py`'s own `_WaveformView` for
+    why that mattered in practice ("clicking on/near a peak... doesn't
+    always result in syncing to that point")."""
+
+    value: float
+    offset_ms: int
+
+
+def compute_peaks(path: Path, bucket_count: int) -> list[Peak] | None:
+    """One `Peak` per bucket, downsampled from the file's own raw PCM
+    frames -- an approximated, low-res waveform, not an actual
+    spectral/RMS analysis: a cheap peak-per-bucket scan is enough for
+    a timeline bar or a preview-pane waveform. Plain `wave` (stdlib,
+    already a dependency elsewhere -- `desk.audio_repair`/
     `desk.recorder_app.features`) reads it directly: every recording
     `desk.recorder_app.features.AudioFeature` writes is 16-bit PCM, the
     only format handled here. `None` (not an exception) for anything
@@ -61,12 +80,13 @@ def compute_peaks(path: Path, bucket_count: int) -> list[float] | None:
             if handle.getsampwidth() != 2:
                 return None
             channels = handle.getnchannels()
+            framerate = handle.getframerate()
             n_frames = handle.getnframes()
-            if n_frames <= 0:
+            if n_frames <= 0 or framerate <= 0:
                 return None
             bucket_frames = max(1, n_frames // max(1, bucket_count))
             window_frames = min(bucket_frames, _MAX_FRAMES_PER_BUCKET)
-            peaks = []
+            peaks: list[Peak] = []
             frame = 0
             while frame < n_frames:
                 handle.setpos(frame)
@@ -75,7 +95,16 @@ def compute_peaks(path: Path, bucket_count: int) -> list[float] | None:
                 samples = struct.unpack(f"<{sample_count}h", raw[: sample_count * 2]) if sample_count > 0 else ()
                 if channels > 1:
                     samples = samples[::channels]  # one channel only -- "low-res" extends to this too
-                peaks.append(max((abs(s) for s in samples), default=0) / 32768.0)
+                if samples:
+                    best_index = max(range(len(samples)), key=lambda j: abs(samples[j]))
+                    value = abs(samples[best_index]) / 32768.0
+                    # `best_index` is in de-interleaved (one-channel)
+                    # sample units, same units `frame` already is.
+                    offset_ms = round((frame + best_index) / framerate * 1000)
+                else:
+                    value = 0.0
+                    offset_ms = round(frame / framerate * 1000)
+                peaks.append(Peak(value, offset_ms))
                 frame += bucket_frames
     except (OSError, wave.Error, EOFError):
         return None

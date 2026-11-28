@@ -50,7 +50,6 @@ from PyQt6.QtWidgets import (  # noqa: E402
     QLabel,
     QPlainTextEdit,
     QPushButton,
-    QSlider,
     QStackedLayout,
     QTableWidget,
     QTableWidgetItem,
@@ -220,7 +219,7 @@ class Track:
     # could.
     thumbnails: dict = field(default_factory=dict)
     thumbnails_requested: bool = False
-    waveform: list[float] | None = None  # audio only: peak-per-bucket, None until computed
+    waveform: list[audio_waveform.Peak] | None = None  # audio only: peak-per-bucket, None until computed
     waveform_computed: bool = False  # distinguishes "not yet tried" from "tried, file didn't parse"
 
 
@@ -666,11 +665,14 @@ class _TimelineRuler(QWidget):
             return
         mid_y = bar.center().y()
         half_height = bar.height() / 2
-        bucket_width = bar.width() / len(peaks)
         painter.setPen(self.palette().base().color())
-        for i, peak in enumerate(peaks):
-            x = bar.left() + i * bucket_width
-            h = max(1.0, peak * half_height)
+        for peak in peaks:
+            # Drawn at its own real timestamp within the track (TODO
+            # `5b2daf2`), via the ruler's own ms_to_x -- consistent
+            # with how the bar itself is positioned -- not a bucket
+            # index's nominal slot within the bar's own width.
+            x = self.ms_to_x(track.start_ms + peak.offset_ms)
+            h = max(1.0, peak.value * half_height)
             painter.drawLine(int(x), int(mid_y - h), int(x), int(mid_y + h))
 
     def _paint_thumbnails(self, painter: QPainter, bar: QRectF, track: Track) -> None:
@@ -861,21 +863,31 @@ class _WaveformView(QWidget):
     anywhere here seeks there immediately (`seek_requested`, emitted
     continuously while the mouse button is held, not just on
     release) -- same live-playhead-dragging behavior
-    `_DetailMediaViewer` also wires up for its existing `QSlider`.
+    `_DetailMediaViewer` also wires up for its existing slider.
     Duplicated from `desk_widgets/recordings/widget.py`'s own
     `_WaveformView` rather than imported -- see `_VideoSurface`'s own
-    docstring above for why that's the established shape here."""
+    docstring above for why that's the established shape here.
+
+    Each peak is drawn at (and a click near it seeks to) its own real
+    `offset_ms` (TODO `5b2daf2`), not a bucket index's nominal slot --
+    "clicking on/near a peak in a waveform doesn't always result in
+    syncing to that point, sometimes it is noticeably off", per the
+    user's own report. A bucket's drawn spike and the exact sample
+    that produced it are now the same point in time by construction,
+    instead of the spike sitting at its bucket's own start while the
+    sample it actually represents could be anywhere later within that
+    bucket's span."""
 
     seek_requested = pyqtSignal(int)  # position in ms
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
-        self._peaks: list[float] | None = None
+        self._peaks: list[audio_waveform.Peak] | None = None
         self._duration_ms = 0
         self._position_ms = 0
 
-    def set_peaks(self, peaks: "list[float] | None") -> None:
+    def set_peaks(self, peaks: "list[audio_waveform.Peak] | None") -> None:
         self._peaks = peaks
         self.update()
 
@@ -894,9 +906,19 @@ class _WaveformView(QWidget):
         self.update()
 
     def _ms_at_x(self, x: float) -> int:
+        """A click's own ms, for seeking. When real peaks are known,
+        snaps to whichever bucket's pixel column was clicked and
+        returns *that bucket's own recorded peak offset* (TODO
+        `5b2daf2`), not a generic linear interpolation -- see this
+        class's own docstring for why. Falls back to plain linear
+        interpolation when there's nothing to snap to (no waveform
+        computed, e.g. a silent/unparseable file)."""
         if self._duration_ms <= 0 or self.width() <= 0:
             return 0
         fraction = min(1.0, max(0.0, x / self.width()))
+        if self._peaks:
+            index = min(len(self._peaks) - 1, int(fraction * len(self._peaks)))
+            return self._peaks[index].offset_ms
         return round(fraction * self._duration_ms)
 
     def mousePressEvent(self, event) -> None:
@@ -912,12 +934,14 @@ class _WaveformView(QWidget):
         painter.fillRect(self.rect(), Qt.GlobalColor.black)
         width, height = self.width(), self.height()
         mid_y = height / 2
-        if self._peaks:
+        if self._peaks and self._duration_ms > 0:
             painter.setPen(QPen(Qt.GlobalColor.green, 1))
-            bucket_width = width / len(self._peaks)
-            for i, peak in enumerate(self._peaks):
-                x = i * bucket_width
-                half_height = max(1.0, peak * mid_y)
+            for peak in self._peaks:
+                # Drawn at its own real timestamp (TODO `5b2daf2`), not
+                # at its bucket's nominal index*width slot -- see this
+                # class's own docstring.
+                x = (peak.offset_ms / self._duration_ms) * width
+                half_height = max(1.0, peak.value * mid_y)
                 painter.drawLine(QPointF(x, mid_y - half_height), QPointF(x, mid_y + half_height))
         elif self._duration_ms > 0:
             painter.setPen(Qt.GlobalColor.gray)
@@ -947,22 +971,177 @@ class _TranscriptToken:
     char_end: int
 
 
+def _token_covering(tokens: "list[_TranscriptToken]", ms: int):
+    """The token covering `ms`, with each token's own end treated as
+    *exclusive* except the very last token's (TODO `5b2daf2`). Two
+    tokens that touch at a shared boundary timestamp -- entirely
+    normal for continuous speech, since whisper's own adjacent
+    sub-chunks are commonly stamped with one ending exactly where the
+    next begins -- then belong to exactly one of them (the *later*
+    one, whose span actually starts there), not whichever happens to
+    come first in the list. Without this, a plain `next((t for t in
+    tokens if t.start_ms <= ms <= t.end_ms), None)` always resolves
+    that tie toward the earlier token regardless of which one a click
+    or a timeline move actually meant -- confirmed directly: clicking
+    a word that starts exactly where the previous one ends highlights
+    it correctly for an instant, then silently snaps back to the
+    *previous* word once `VideoTimelineWidget._on_query`'s own
+    round-trip calls `highlight_at` again with that same `ms`."""
+    for i, token in enumerate(tokens):
+        if token.start_ms <= ms < token.end_ms:
+            return token
+        if i == len(tokens) - 1 and ms == token.end_ms:
+            return token
+    return None
+
+
 class _ClickableTranscriptView(QPlainTextEdit):
-    """`_DetailMediaViewer`'s own transcript pane: a plain `QPlainTextEdit`
-    except a left click anywhere reports the character offset under the
-    cursor, so `_DetailMediaViewer` can look up (and move the playhead
-    to) whichever word/phrase token that offset falls in (TODO
-    `5c6110a`) -- "clicking on a word... should select it and move the
-    viewer playhead to it", per the user's own request. A small,
-    local subclass rather than an event filter -- there's nothing else
-    for this view to do with a click."""
+    """`_DetailMediaViewer`'s own transcript pane: a plain
+    `QPlainTextEdit` except a left click anywhere reports the character
+    offset under the cursor (TODO `5c6110a`) -- so `_DetailMediaViewer`
+    can look up (and move the playhead to) whichever word/phrase token
+    that offset falls in -- "clicking on a word... should select it and
+    move the viewer playhead to it", per the user's own request.
+
+    Also reports the earliest character offset of the current
+    *selection* whenever it changes (TODO `5b2daf2`) -- "selecting a
+    word/phrase... should be the same as clicking on it; for now, the
+    earliest time selected is the point in time that should be
+    synced", per the user's own follow-up. Hooking `selectionChanged`
+    (rather than handling each input method separately) covers every
+    way Qt's own text editing already lets a selection change for
+    free: a mouse drag, a double-click-to-select-a-word, Shift+Arrow
+    -- `textCursor().selectionStart()` is always the lower of the
+    selection's own two ends regardless of which direction the
+    selection was made in, so this is already "the earliest point
+    selected" with no extra min/max needed. A plain click that doesn't
+    create a selection at all never fires `selectionChanged`, which is
+    exactly why `position_clicked` (from `mousePressEvent` directly)
+    still needs to exist alongside it.
+
+    A small, local subclass rather than an event filter -- there's
+    nothing else for this view to do with a click or a selection."""
 
     position_clicked = pyqtSignal(int)  # character offset into the document
+    selection_changed_at = pyqtSignal(int)  # the earliest character offset in the current (non-empty) selection
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._programmatic_selection = False
+        self.selectionChanged.connect(self._on_selection_changed)
 
     def mousePressEvent(self, event) -> None:
         super().mousePressEvent(event)
         if event.button() == Qt.MouseButton.LeftButton:
             self.position_clicked.emit(self.cursorForPosition(event.position().toPoint()).position())
+
+    def _on_selection_changed(self) -> None:
+        if self._programmatic_selection:
+            return
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            self.selection_changed_at.emit(cursor.selectionStart())
+
+    def set_highlight_cursor(self, cursor: QTextCursor) -> None:
+        """Sets the visible text cursor/selection to `cursor` -- used
+        to highlight a token and scroll to it (TODO `5c6110a`) --
+        without re-triggering `selection_changed_at` (TODO `5b2daf2`).
+        `setTextCursor()` with a selecting cursor fires
+        `selectionChanged` exactly like any other selection change,
+        which would otherwise feed straight back into
+        `_DetailMediaViewer._on_transcript_clicked` and recurse
+        forever -- confirmed directly (`RecursionError`) while adding
+        `selection_changed_at` in the first place."""
+        self._programmatic_selection = True
+        try:
+            self.setTextCursor(cursor)
+        finally:
+            self._programmatic_selection = False
+
+
+class _PaintedSeekBar(QWidget):
+    """`_DetailMediaViewer`'s own playback progress/seek bar -- custom
+    -painted, not a native `QSlider` (TODO `5b2daf2`, "the slider in
+    the viewer doesn't seem to be scaled properly; it moves off the
+    end"). `QSlider` was the one remaining *native* (not
+    custom-painted) control left in this viewer -- `_WaveformView` and
+    `_TimelineRuler` both already paint themselves with a plain
+    `QPainter` instead, for exactly the reason this one needed to
+    follow: a native control's own handle-position math has no notion
+    of the Workspace Canvas's own pan/zoom, the same category of bug
+    already confirmed and documented for a native `QComboBox`
+    (`LEARNINGS.md`) and warned about for a native `QTreeView`
+    (`python-widget-conventions.md`) elsewhere in this project. Same
+    paint-a-groove-and-handle, click/drag-to-seek shape `_WaveformView`
+    already uses, minus the waveform."""
+
+    seek_requested = pyqtSignal(int)  # position in ms, emitted continuously while dragging
+    drag_started = pyqtSignal()
+    drag_released = pyqtSignal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self._duration_ms = 0
+        self._position_ms = 0
+        self._dragging = False
+        self.setEnabled(False)
+        self.setMinimumHeight(18)
+        self.setMaximumHeight(18)
+
+    def set_duration(self, duration_ms: int) -> None:
+        self._duration_ms = max(0, duration_ms)
+        self.update()
+
+    def set_position(self, position_ms: int) -> None:
+        self._position_ms = max(0, position_ms)
+        self.update()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        self.update()  # enabled/disabled state changes color -- repaint to reflect it
+
+    def _ms_at_x(self, x: float) -> int:
+        if self._duration_ms <= 0 or self.width() <= 0:
+            return 0
+        fraction = min(1.0, max(0.0, x / self.width()))
+        return round(fraction * self._duration_ms)
+
+    def mousePressEvent(self, event) -> None:
+        if not self.isEnabled() or event.button() != Qt.MouseButton.LeftButton or self._duration_ms <= 0:
+            return
+        self._dragging = True
+        self.drag_started.emit()
+        self.seek_requested.emit(self._ms_at_x(event.position().x()))
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging and self._duration_ms > 0:
+            self.seek_requested.emit(self._ms_at_x(event.position().x()))
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.drag_released.emit()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), self.palette().base())
+        width, height = self.width(), self.height()
+        mid_y = height / 2
+        groove_color = self.palette().mid().color()
+        painter.setPen(QPen(groove_color, 2))
+        painter.drawLine(QPointF(2, mid_y), QPointF(max(2.0, width - 2), mid_y))
+        if self._duration_ms <= 0:
+            return
+        fraction = min(1.0, max(0.0, self._position_ms / self._duration_ms))
+        x = 2 + fraction * max(0.0, width - 4)
+        fill_color = self.palette().highlight().color() if self.isEnabled() else groove_color
+        painter.setPen(QPen(fill_color, 2))
+        painter.drawLine(QPointF(2, mid_y), QPointF(x, mid_y))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(fill_color)
+        radius = max(1.0, min(6.0, height / 2 - 1))
+        painter.drawEllipse(QPointF(x, mid_y), radius, radius)
 
 
 class _DetailMediaViewer(QWidget):
@@ -1047,6 +1226,11 @@ class _DetailMediaViewer(QWidget):
         self._transcript_view = _ClickableTranscriptView()
         self._transcript_view.setReadOnly(True)  # content, not a label: selectable so it can be copied
         self._transcript_view.position_clicked.connect(self._on_transcript_clicked)
+        # Selecting (not just clicking) a word/phrase does the same
+        # thing (TODO `5b2daf2`) -- both land on the same handler;
+        # _token_at_char/_on_transcript_clicked don't care which
+        # signal supplied the character offset.
+        self._transcript_view.selection_changed_at.connect(self._on_transcript_clicked)
         self._tokens: list[_TranscriptToken] = []
         # A placeholder page (TODO `dd10108`): shown by `show_loading`
         # while a file-open job sits in VideoTimelineWidget's own
@@ -1092,17 +1276,10 @@ class _DetailMediaViewer(QWidget):
         self._play_button.setEnabled(False)
         self._play_button.clicked.connect(self._toggle_play)
 
-        self._slider = QSlider(Qt.Orientation.Horizontal)
-        self._slider.setRange(0, 0)
-        self._slider.setEnabled(False)
-        # A bit shorter than the default (TODO `dd10108`, reported
-        # directly by the user): at full height, crowded against the
-        # new "Sync Timeline" button added right after it (below), the
-        # handle's own circular part was getting visually obscured.
-        self._slider.setMaximumHeight(18)
-        self._slider.sliderPressed.connect(self._on_slider_pressed)
-        self._slider.sliderMoved.connect(self._on_seek_requested)  # live seek while dragging
-        self._slider.sliderReleased.connect(self._on_slider_released)
+        self._slider = _PaintedSeekBar()  # TODO `5b2daf2`: not a native QSlider -- see _PaintedSeekBar's own docstring
+        self._slider.drag_started.connect(self._on_slider_pressed)
+        self._slider.seek_requested.connect(self._on_seek_requested)  # live seek while dragging
+        self._slider.drag_released.connect(self._on_slider_released)
 
         self._time_label = QLabel("0:00 / 0:00")
         self._time_label.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
@@ -1248,7 +1425,7 @@ class _DetailMediaViewer(QWidget):
         self._name_label.setText(label)
         self._play_button.setEnabled(False)
         self._slider.setEnabled(False)
-        self._slider.setRange(0, 0)
+        self._slider.set_duration(0)
         self._time_label.setText("0:00 / 0:00")
         self._sync_button.setEnabled(False)  # no single continuous position to sync the timeline from
         lines: list[str] = []
@@ -1279,8 +1456,10 @@ class _DetailMediaViewer(QWidget):
         directly by `VideoTimelineWidget._load_row_into_viewer` when
         the same transcript file is still loaded, so moving the
         timeline only shifts which word is highlighted, not the whole
-        view."""
-        token = next((t for t in self._tokens if t.start_ms <= ms <= t.end_ms), None)
+        view. Uses `_token_covering` (TODO `5b2daf2`), not a plain
+        inclusive-both-ends scan -- see that function's own docstring
+        for the backward-snap bug that caused."""
+        token = _token_covering(self._tokens, ms)
         if token is None:
             self._transcript_view.setExtraSelections([])
             return
@@ -1309,7 +1488,7 @@ class _DetailMediaViewer(QWidget):
         selection.cursor = cursor
         selection.format.setBackground(QColor(255, 230, 80, 90))
         self._transcript_view.setExtraSelections([selection])
-        self._transcript_view.setTextCursor(cursor)
+        self._transcript_view.set_highlight_cursor(cursor)
         self._transcript_view.ensureCursorVisible()
 
     def clear(self, message: str = "Select a row to view its recording.") -> None:
@@ -1324,7 +1503,7 @@ class _DetailMediaViewer(QWidget):
         self._name_label.setText(message)
         self._play_button.setEnabled(False)
         self._slider.setEnabled(False)
-        self._slider.setRange(0, 0)
+        self._slider.set_duration(0)
         self._time_label.setText("0:00 / 0:00")
         self._sync_button.setEnabled(False)
 
@@ -1338,13 +1517,13 @@ class _DetailMediaViewer(QWidget):
         self._play_button.setText("Pause" if state == QMediaPlayer.PlaybackState.PlayingState else "Play")
 
     def _on_duration_changed(self, duration_ms: int) -> None:
-        self._slider.setRange(0, duration_ms)
+        self._slider.set_duration(duration_ms)
         self._waveform_view.set_duration(duration_ms)
         self._update_time_label()
 
     def _on_position_changed(self, position_ms: int) -> None:
         if not self._slider_being_dragged:
-            self._slider.setValue(position_ms)
+            self._slider.set_position(position_ms)
         self._waveform_view.set_position(position_ms)
         self._update_time_label()
 
@@ -1356,7 +1535,11 @@ class _DetailMediaViewer(QWidget):
 
     def _on_slider_released(self) -> None:
         self._slider_being_dragged = False
-        self._player.setPosition(self._slider.value())
+        # No final re-seek-to-"value" here, unlike the old QSlider-based
+        # version: _PaintedSeekBar has no separate "value" concept to
+        # read back -- every _on_seek_requested call during the drag
+        # (including, in practice, the one immediately before release)
+        # already called setPosition() with the live position.
 
     def _on_seek_requested(self, position_ms: int) -> None:
         """Live playhead dragging (TODO 67fb7cd): the slider's own

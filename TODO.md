@@ -6,7 +6,7 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
-5b2daf2. Video Timeline widget, four bugs filed together directly by
+5b2daf2. COMPLETED: Video Timeline widget, four bugs filed together directly by
    the user, investigate all before fixing any: (a) selecting a word/
    phrase in the transcript (not just a bare click) should sync the
    same way clicking it does -- for now, the earliest time among what's
@@ -16,7 +16,7 @@ reordered or its description edited.
    sync to that point -- sometimes noticeably off. (d) the viewer's own
    slider doesn't seem scaled properly; it moves off the end.
 
-   [planned: video-timeline-viewer-sync-bugs-investigation.md]
+   [planned: video-timeline-viewer-sync-bugs-investigation.md (COMPLETED)]
 
    Investigated 2026-11-25 (no fixes applied yet -- see the plan's own
    Status section for why): (b) is CONFIRMED and reproduced directly
@@ -57,6 +57,42 @@ reordered or its description edited.
    being obscured) is a plausible aggravating factor -- shrinking a
    native control's own height can change how its style renders the
    handle -- but likely not the sole cause on its own.
+
+   COMPLETED 2026-11-28 (picked back up on direct request): fixed all
+   four. (a)/(b): new `_token_covering` (half-open ranges except the
+   very last token) replaces the bare inclusive-both-ends `next()`
+   scan in `highlight_at`; `_ClickableTranscriptView` now also hooks
+   `selectionChanged` (`selection_changed_at`, `textCursor()
+   .selectionStart()` -- already "the earliest point" by Qt's own
+   definition regardless of drag direction) alongside the existing
+   plain-click signal, both routed to the same handler. Hit and fixed
+   a real `RecursionError` along the way: `_highlight_token`'s own
+   `setTextCursor()` call fires `selectionChanged` itself, which fed
+   straight back in -- fixed with a small re-entrancy guard
+   (`set_highlight_cursor`). (c): `desk.audio_waveform.compute_peaks`
+   now returns `Peak(value, offset_ms)` per bucket -- the real
+   timestamp of whichever sample produced the peak, not just its
+   magnitude -- and both `_WaveformView` copies (this widget's and
+   `desk_widgets/recordings/widget.py`'s own duplicate, since the
+   function is shared) draw/seek using that real offset instead of a
+   bucket index's nominal slot. (d): new custom-painted
+   `_PaintedSeekBar` replaces `_DetailMediaViewer`'s own `QSlider`
+   entirely -- the same category of fix `PaintedComboBox` already made
+   for the analogous native-control-under-canvas-zoom bug.
+   Tests: `verify_audio_waveform.py` grew from 12 to 16 checks (a
+   peak buried mid-bucket reports its own real timestamp, not the
+   bucket's start -- the direct proof for (c)'s fix);
+   `verify_video_timeline_widget.py` grew from 167 to 175 (the
+   touching-boundary repro now passing, a real drag-selection
+   reporting its own earliest token, peak-snapped `_ms_at_x`,
+   `_PaintedSeekBar`'s own press/move/release/disabled behavior);
+   `verify_recordings_widget.py` grew from 38 to 40 (the same
+   peak-snapping fix, since it shares `compute_peaks`). Full
+   `tests/verify/` suite re-run clean.
+   **Live verification not done for (c)/(d)** -- both fixes are
+   principled rather than guesses even without it (see the plan's own
+   per-bug Implementation notes for why), but real interaction is
+   still the only way to fully confirm either.
 
 27cd3ad. COMPLETED: Video Timeline widget, two more changes requested
    directly by the user, following on from TODO `dd10108`. (1) The

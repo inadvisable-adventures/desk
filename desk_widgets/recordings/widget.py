@@ -130,18 +130,24 @@ class _WaveformView(QWidget):
     seeks there immediately (`seek_requested`, emitted continuously
     while the mouse button is held -- not just on release), the same
     live-playhead-dragging behavior `RecordingsWidget` also wires up
-    for its existing `QSlider`."""
+    for its existing slider.
+
+    Each peak is drawn at (and a click near it seeks to) its own real
+    `offset_ms` (TODO `5b2daf2`, originally reported against
+    `desk_widgets/video_timeline/widget.py`'s own identical copy of
+    this class), not a bucket index's nominal slot -- see
+    `desk.audio_waveform.Peak`'s own docstring for why that matters."""
 
     seek_requested = pyqtSignal(int)  # position in ms
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
-        self._peaks: list[float] | None = None
+        self._peaks: list[audio_waveform.Peak] | None = None
         self._duration_ms = 0
         self._position_ms = 0
 
-    def set_peaks(self, peaks: "list[float] | None") -> None:
+    def set_peaks(self, peaks: "list[audio_waveform.Peak] | None") -> None:
         self._peaks = peaks
         self.update()
 
@@ -160,9 +166,16 @@ class _WaveformView(QWidget):
         self.update()
 
     def _ms_at_x(self, x: float) -> int:
+        """A click's own ms, for seeking. Snaps to the clicked bucket's
+        own recorded peak offset (TODO `5b2daf2`) when real peaks are
+        known, rather than a generic linear interpolation -- see this
+        class's own docstring."""
         if self._duration_ms <= 0 or self.width() <= 0:
             return 0
         fraction = min(1.0, max(0.0, x / self.width()))
+        if self._peaks:
+            index = min(len(self._peaks) - 1, int(fraction * len(self._peaks)))
+            return self._peaks[index].offset_ms
         return round(fraction * self._duration_ms)
 
     def mousePressEvent(self, event) -> None:
@@ -178,12 +191,14 @@ class _WaveformView(QWidget):
         painter.fillRect(self.rect(), Qt.GlobalColor.black)
         width, height = self.width(), self.height()
         mid_y = height / 2
-        if self._peaks:
+        if self._peaks and self._duration_ms > 0:
             painter.setPen(QPen(Qt.GlobalColor.green, 1))
-            bucket_width = width / len(self._peaks)
-            for i, peak in enumerate(self._peaks):
-                x = i * bucket_width
-                half_height = max(1.0, peak * mid_y)
+            for peak in self._peaks:
+                # Drawn at its own real timestamp (TODO `5b2daf2`), not
+                # at a bucket index's nominal slot -- see this class's
+                # own docstring.
+                x = (peak.offset_ms / self._duration_ms) * width
+                half_height = max(1.0, peak.value * mid_y)
                 painter.drawLine(QPointF(x, mid_y - half_height), QPointF(x, mid_y + half_height))
         elif self._duration_ms > 0:
             painter.setPen(Qt.GlobalColor.gray)

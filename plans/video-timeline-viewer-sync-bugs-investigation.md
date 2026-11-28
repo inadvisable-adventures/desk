@@ -1,14 +1,32 @@
-# Video Timeline viewer sync bugs: investigation (TODO `5b2daf2`)
+# Video Timeline viewer sync bugs: investigation + fixes (TODO `5b2daf2`) -- COMPLETED, but see Status
 
 ## Status
 
-**Investigation only -- no fixes applied**, per the user's own explicit
-request ("investigate all of them before making any fixes"). This
-plan documents root-cause findings for all four bugs and, for each,
-how confident that finding is and what's left to confirm. The next
-step is for the user (or a follow-up TODO item once prioritized) to
-decide which fix(es) to proceed with -- this plan doesn't propose a
-specific implementation for any of them, only diagnoses.
+Investigated first (no fixes), then picked back up on direct request
+and implemented all four. Verified headlessly: `verify_audio_waveform
+.py` grew from 12 to 16 checks; `verify_video_timeline_widget.py` grew
+from 167 to 175; `verify_recordings_widget.py` grew from 38 to 40. Full
+`tests/verify/` suite re-run clean (see the commit for the exact
+count).
+
+**Live verification was not done** for (c) or (d) specifically --
+both were flagged during investigation as needing real visual/
+interaction confirmation, which this session still can't provide. The
+fixes for both are nonetheless principled, not guesses: (c) is now
+provably correct for the exact mechanism identified (a direct test
+proves a peak buried mid-bucket reports its own real timestamp, not
+the bucket's start); (d) replaces the one remaining native control in
+this viewer with a custom-painted equivalent, the same fix this
+project already made for the analogous `QComboBox` bug, so the whole
+category of "native control desyncs from the canvas's own zoom" no
+longer applies to it regardless of how it looked before. Ask the user
+to click the placed instance's `[STALE]` badge and confirm all four
+live: select overlapping/touching words, drag-select a phrase, click
+near a few different waveform peaks, and watch the new seek bar's own
+handle at both ends of playback.
+
+What follows is the original investigation (unchanged), with a new
+"Implementation" subsection added under each bug.
 
 ## The four bugs, as filed
 
@@ -71,6 +89,22 @@ half-open (`start_ms <= ms < end_ms`, with the *last* token's own
 range inclusive at its end) so a shared boundary belongs to exactly
 one token, not both.
 
+### Implementation
+
+New module-level `_token_covering(tokens, ms)`: half-open
+(`start_ms <= ms < end_ms`) for every token except the very last one
+in the list, whose own end stays inclusive (so clicking exactly at the
+end of the transcript still matches something). `highlight_at` now
+calls this instead of a bare `next()` scan. Re-ran the exact repro
+from the investigation above against the fix: clicking "world" now
+stays highlighted as "world" through the round-trip (previously
+reverted to "hello"). Deliberately left `segment_covering` (a
+different, pre-existing function with the same theoretical class of
+boundary-tie issue, used for the detail table's own Start/Duration
+columns) unchanged -- it wasn't the mechanism reproduced here, and
+touching it risks a different, not-yet-reported surface; worth its
+own look if it's ever actually observed misbehaving.
+
 ## (a) Transcript selection -- feature gap, not a hidden bug
 
 `_ClickableTranscriptView` (the `QPlainTextEdit` subclass backing the
@@ -105,6 +139,33 @@ handling for Shift+Arrow) and compute the earliest token whose
 character range overlaps the current `textCursor().selectionStart()`/
 `selectionEnd()` span, rather than only ever looking at a single press
 point.
+
+### Implementation
+
+`_ClickableTranscriptView` now also hooks `selectionChanged`, emitting
+a new `selection_changed_at(char_offset)` with `textCursor()
+.selectionStart()` whenever the selection is non-empty. `selectionStart
+()` is already defined by Qt to be the lower of the selection's own two
+ends regardless of which direction it was made in, so this is "the
+earliest point selected" with zero extra min/max logic needed, and it
+covers every way Qt's own text editing already lets a selection
+change -- a mouse drag (either direction), double-click-to-select-a
+-word, Shift+Arrow -- for free, with no separate handling of each
+input method. `_DetailMediaViewer` wires both `position_clicked` (the
+existing plain-click signal) and the new `selection_changed_at` to the
+same `_on_transcript_clicked` handler.
+
+Hit one real bug while wiring this up, not just in the investigation:
+`_highlight_token`'s own `setTextCursor(cursor)` call (to visually
+select and scroll to a token) *itself* fires `selectionChanged`, which
+fed straight back into the new handler and recursed until
+`RecursionError`. Fixed with a small re-entrancy guard
+(`_ClickableTranscriptView.set_highlight_cursor`, a
+`_programmatic_selection` flag) so a *programmatic* selection change
+never re-emits `selection_changed_at`. Confirmed directly: a
+synthetic drag-selection spanning "world" and "foo" (two later words)
+reports the earlier one's own start time, matching the user's own
+spec exactly.
 
 ## (c) Waveform click-to-sync precision -- plausible, reasoned, not live-confirmed
 
@@ -148,6 +209,37 @@ own zoom either). Worth checking live before deciding on a fix (e.g.
 "seek to the actual timestamp of the loudest sample" vs. "accept the
 bucket's own start as its granularity and don't call it a bug past
 some reasonable resolution").
+
+### Implementation
+
+Went with "seek to the actual timestamp of the loudest sample" --
+`desk.audio_waveform.compute_peaks` now returns a `Peak(value,
+offset_ms)` per bucket instead of a bare `float`, where `offset_ms` is
+the real, absolute-within-the-file timestamp of whichever sample
+produced `value` (found via `max(range(len(samples)), key=...)`
+instead of just `max(abs(s) for s in samples)`). Both `_WaveformView`
+copies (`desk_widgets/video_timeline/widget.py` and
+`desk_widgets/recordings/widget.py`'s own duplicate -- this function
+is shared by both, so the API change touches both call sites) now
+paint each spike at its own `offset_ms`-derived x position instead of
+`bucket_index * bucket_width`, and `_ms_at_x` snaps a click to the
+clicked bucket's own `offset_ms` instead of linearly interpolating.
+The ruler's own per-track waveform bars (`_paint_waveform`) get the
+same treatment, via `self.ms_to_x(track.start_ms + peak.offset_ms)`,
+for visual consistency with the viewer (not strictly required by the
+bug report, since ruler bars aren't click-to-seek, but cheap once the
+unpacking changed anyway).
+
+Directly proved this fixes the identified mechanism (not just "doesn't
+crash"): a synthetic file with a single loud sample buried dead-center
+in an otherwise-quiet bucket reports that exact sample's own timestamp,
+not the bucket's start (`verify_audio_waveform.py`'s "a peak buried in
+the middle of a bucket..." check). What's still unconfirmed is whether
+this was the *only* source of "noticeably off" -- it's the one
+concrete mechanism the investigation found and ruled nothing else out
+(the coordinate math itself was already exact), so it's the right fix
+for what's known, with the live-confirmation gap being "is there
+anything else," not "is this wrong."
 
 ## (d) Viewer slider scaling -- leading hypothesis, not live-confirmed
 
@@ -195,13 +287,44 @@ fix direction is replacing the native `QSlider` with a custom-painted
 equivalent -- the same migration `PaintedComboBox` already made for
 exactly this reason -- rather than tuning the native one further.
 
-## What wasn't done (deliberately)
+### Implementation
 
-- No code changes to `desk_widgets/video_timeline/widget.py` for any
-  of the four bugs.
-- No live/visual verification attempted for (c) or (d) -- both are
-  flagged above as needing it before a fix is designed, not just
-  implemented.
-- No new TODO items spun off for the fixes themselves yet; that's a
-  decision for whoever prioritizes next, once this investigation is
-  reviewed.
+Went straight to that fix direction rather than tuning the native
+control further: new `_PaintedSeekBar(QWidget)` (`desk_widgets/
+video_timeline/widget.py` only -- `desk_widgets/recordings/widget.py`
+still uses a plain `QSlider` for its own, unrelated player and wasn't
+reported) replaces `self._slider` entirely. Same shape `_WaveformView`
+already uses: a plain `QPainter` groove/fill/handle, `mousePressEvent`/
+`mouseMoveEvent`/`mouseReleaseEvent` driving `seek_requested(ms)`
+(continuous, like the old `sliderMoved`) plus `drag_started`/
+`drag_released` (replacing `sliderPressed`/`sliderReleased`, needed
+because this widget has no separate native "value" to read back on
+release -- the last live `seek_requested` during the drag already set
+it). `set_duration`/`set_position` replace `setRange`/`setValue`;
+`setEnabled`/`isEnabled` are unchanged, inherited straight from
+`QWidget`.
+
+This removes the whole *category* of bug regardless of exactly how it
+manifested before (handle-position math that has no notion of the
+canvas's own zoom, same as the now-fixed `QComboBox` case) -- not a
+guess at which specific symptom was "the" bug, since there wasn't a
+live session available to pin that down more precisely.
+
+## What was implemented
+
+All four: (a) and (b) in `_ClickableTranscriptView`/`_TranscriptToken`
+-adjacent code (`_token_covering`, `selection_changed_at`); (c) in
+`desk.audio_waveform.compute_peaks` (now returns `Peak(value,
+offset_ms)`) plus both `_WaveformView` copies; (d) in a new
+`_PaintedSeekBar` replacing `_DetailMediaViewer`'s own `QSlider`. See
+each bug's own "Implementation" subsection above for specifics.
+
+## What's still not done
+
+- Live/visual confirmation for (c) and (d) -- see each one's own
+  Implementation note above for why the fixes are principled rather
+  than guesses even without it.
+- `segment_covering`'s own analogous touching-boundary tie-break (see
+  (b)'s Implementation note) -- a different function, not the
+  mechanism actually reproduced, left alone to avoid scope creep into
+  an unreported surface.

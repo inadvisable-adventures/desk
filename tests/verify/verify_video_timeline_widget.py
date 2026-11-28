@@ -30,7 +30,7 @@ app = QApplication(sys.argv)
 
 import PyQt6.QtWidgets as qtw  # noqa: E402
 
-from desk import media_metadata, recording_catalog, transcript_pool, video_sessions, video_thumbnail  # noqa: E402
+from desk import audio_waveform, media_metadata, recording_catalog, transcript_pool, video_sessions, video_thumbnail  # noqa: E402
 from desk.recorder_service import RecorderService  # noqa: E402
 from desk.shell import current_context  # noqa: E402
 from desk.widget_logs import format_time_iso  # noqa: E402
@@ -555,7 +555,7 @@ with tempfile.TemporaryDirectory() as tmp:
         handle.writeframes(struct.pack("<8000h", *([16000, -16000] * 4000)))
     peaks = module._compute_waveform_peaks(audio_path, bucket_count=50)
     check("a real WAV produces waveform peaks", peaks is not None and len(peaks) > 0)
-    check("peaks are normalized to 0..1", peaks is not None and all(0.0 <= p <= 1.0 for p in peaks))
+    check("peaks are normalized to 0..1", peaks is not None and all(0.0 <= p.value <= 1.0 for p in peaks))
     check("a non-existent file's waveform is None, not an exception", module._compute_waveform_peaks(recordings_dir / "nope.wav", 10) is None)
     bogus = recordings_dir / "bogus.wav"
     bogus.write_bytes(b"not actually a wav file")
@@ -635,7 +635,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("clearing resets to the video-surface page even from the transcript page", viewer._media_stack.currentIndex() == 0)
     check("clearing disables the Sync Timeline button", not viewer._sync_button.isEnabled())
 
-    check("the slider's live-drag signal is wired up", viewer._slider.receivers(viewer._slider.sliderMoved) > 0)
+    check("the slider's live-drag signal is wired up", viewer._slider.receivers(viewer._slider.seek_requested) > 0)
     check(
         "the waveform's own drag-to-seek signal is wired up",
         viewer._waveform_view.receivers(viewer._waveform_view.seek_requested) > 0,
@@ -645,9 +645,64 @@ with tempfile.TemporaryDirectory() as tmp:
     wview.resize(200, 60)
     check("with no duration set, position math degenerates to 0", wview._ms_at_x(50) == 0)
     wview.set_duration(10_000)
-    check("the view's left edge maps to position 0", wview._ms_at_x(0) == 0)
-    check("the view's right edge maps to the full duration", wview._ms_at_x(200) == 10_000)
-    check("the view's midpoint maps to half the duration", wview._ms_at_x(100) == 5_000)
+    check("with no peaks known, the view's left edge maps to position 0 (plain linear fallback)", wview._ms_at_x(0) == 0)
+    check("...the right edge to the full duration", wview._ms_at_x(200) == 10_000)
+    check("...and the midpoint to half the duration", wview._ms_at_x(100) == 5_000)
+
+    # TODO 5b2daf2: once real peaks are known, a click snaps to the
+    # clicked bucket's own recorded offset_ms, not a linear
+    # interpolation -- "clicking on/near a peak... doesn't always
+    # result in syncing to that point", per the user's own report.
+    # Two buckets over a 10s span, each peaking somewhere other than
+    # its own nominal bucket-index position.
+    wview.set_peaks([audio_waveform.Peak(0.5, 1234), audio_waveform.Peak(0.9, 8765)])
+    check("clicking in the first bucket's pixel column snaps to its own real peak offset, not a linear guess", wview._ms_at_x(40) == 1234)
+    check("clicking in the second bucket's pixel column snaps to its own real peak offset", wview._ms_at_x(150) == 8765)
+
+    # -- TODO `5b2daf2`: _PaintedSeekBar, replacing the native QSlider --
+    class _FakeSeekBarPress:
+        def button(self):
+            return Qt.MouseButton.LeftButton
+
+        def position(self):
+            return QPointF(50, 9)
+
+        def accept(self):
+            pass
+
+    class _FakeSeekBarMove:
+        def __init__(self, x):
+            self._x = x
+
+        def position(self):
+            return QPointF(self._x, 9)
+
+    class _FakeSeekBarRelease:
+        def button(self):
+            return Qt.MouseButton.LeftButton
+
+    seek_bar = module._PaintedSeekBar()
+    seek_bar.resize(200, 18)
+    check("a fresh seek bar starts disabled", not seek_bar.isEnabled())
+    seek_bar_calls = []
+    seek_bar.seek_requested.connect(lambda ms: seek_bar_calls.append(("seek", ms)))
+    seek_bar.drag_started.connect(lambda: seek_bar_calls.append(("started",)))
+    seek_bar.drag_released.connect(lambda: seek_bar_calls.append(("released",)))
+    seek_bar.mousePressEvent(_FakeSeekBarPress())
+    check("pressing while disabled does nothing", seek_bar_calls == [])
+    seek_bar.setEnabled(True)
+    seek_bar.set_duration(10_000)
+    seek_bar.mousePressEvent(_FakeSeekBarPress())
+    check("pressing while enabled starts a drag and seeks to the press position", seek_bar_calls == [("started",), ("seek", round(50 / 200 * 10_000))])
+    seek_bar_calls.clear()
+    seek_bar.mouseMoveEvent(_FakeSeekBarMove(150))
+    check("moving while dragging seeks live", seek_bar_calls == [("seek", round(150 / 200 * 10_000))])
+    seek_bar_calls.clear()
+    seek_bar.mouseReleaseEvent(_FakeSeekBarRelease())
+    check("releasing ends the drag", seek_bar_calls == [("released",)])
+    seek_bar_calls.clear()
+    seek_bar.mouseMoveEvent(_FakeSeekBarMove(180))
+    check("moving after release (no longer dragging) does nothing", seek_bar_calls == [])
 
     # Waveform painting caches its result on the Track, not recomputed
     # every paint.
