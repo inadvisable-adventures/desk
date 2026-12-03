@@ -11636,6 +11636,11 @@ be2ce4e. Remote session daemon: design (and if the design is sound, the first
    remote. Pairs with TODO `38b5bef`'s hosting recommendation and TODOs
    `6e51e9f`/`172b236` (the remote machine wants the confinement too).
 
+   Note (2026-12-02): this needs *some* kind of confinement on the remote
+   machine, like what TODOs `6e51e9f` and `172b236` (both now in
+   `PARKINGLOT.md`) describe, but other approaches could be acceptable too,
+   such as limited DSLs that are sandboxed by design.
+
 742ba0a. COMPLETED: Add pypdf as an optional Desk dependency (a `desk[pdf]`
    extra), explicitly framed as a provisional stopgap for PDF
    structural parsing (e.g. outline/bookmark extraction) needed by
