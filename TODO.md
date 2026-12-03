@@ -11614,19 +11614,6 @@ cc78e9d. Deprecation rewriters: preview, confirm and apply mechanical rewrites o
    external files, the file tree) keep working. Depends on TODO `2924940`'s
    tiers.
 
-6e51e9f. Confined subprocess runner (`desk.confine`): one small interface for
-   "run this command confined to these paths with this network policy", with a
-   **macOS Seatbelt backend** (`sandbox-exec` profile generated per run --
-   deprecated but still functional and what comparable tools use). Use it for
-   hmsvc services and Rust installed jobs first (the only things that are
-   already subprocesses -- python installed jobs and tempui python `Job`s run
-   in-process today, see TODO `d35f298`). Cover
-   a profile that allows the project directory and `.desk_temp`, denies other
-   user files, and makes network opt-in; confirm behavior with real runs, not
-   assumed; a clear error when the sandbox itself fails to start. Design the
-   interface so a Linux backend (bubblewrap/Landlock) can slot in later without
-   changing callers. Depends on TODO `2924940`.
-
 172b236. Confine the `claude` subprocess: evaluate Claude Code's own sandboxing
    option against a Seatbelt wrapper from TODO `6e51e9f`, building on the
    existing scoped-session code (`ClaudeSession` `allowed_paths`, whose
@@ -11645,17 +11632,6 @@ b195218. Finer-grained Bridge capabilities: today a capability is a coarse
    scoped-capability data model plus approval for the `fs` scopes of TODO
    `73e375f`; the rest is later. Include how a granted/denied decision is
    remembered per project and how the user reviews/revokes grants.
-
-d35f298. Spike: run `kind: "python"` widgets, in-process transforms, python
-   installed jobs and tempui python `Job`s/`DeskProc` scripts out of
-   process, to learn what the proxy cost really is -- today they run in
-   Desk's own process with full access, so isolating them means a process
-   boundary and proxying their Qt UI. Timeboxed investigation, not a rewrite:
-   try one simple widget in a child process rendering through an existing Qt
-   embedding or remote-view mechanism, measure latency/complexity, list what
-   breaks (`current_context` hooks, signals, focus, file dialogs), and
-   recommend either a path forward or "keep python widgets as the trusted
-   tier." Depends on TODO `2924940`.
 
 be2ce4e. Remote session daemon: design (and if the design is sound, the first
    slice of) running `ClaudeSession` on a remote, always-on machine with Desk

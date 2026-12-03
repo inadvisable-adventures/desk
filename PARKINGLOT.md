@@ -1505,3 +1505,72 @@ This file captures thoughts and TODO items that arise during work on other thing
   than via an incidental `git status`. Open design questions: how a "related project" is declared (formalizing something like
   a per-project notes convention), what counts as "in flight" (claimed handoff requests, uncommitted changes, recent commits),
   and how it composes with the handoff store from TODO `e814eaf`. Not ready to act on.
+
+- **Sandboxes for Desk-authored code** (user proposal, with TODO `d35f298`'s spike, moved here from `TODO.md`)
+
+  **Why parked:** Desk's maintainer has identified all of this (the proposal and both TODO items below) as
+  distractions from replacing these all with DSLs.
+
+  **The goal, from the user:** a set of sandboxes for Desk-authored code with various kinds of access to the filesystem
+  and to Desk internals. Most widgets, and even installed jobs, probably should not run in Desk's process or touch its
+  internal data structures. When they do use the filesystem they should generally see a limited, simplified view that
+  makes them easier to write, less accident-prone and more portable. Desk "services" should be available to Python and
+  Rust widgets/jobs through an API, as they are to HTML widgets.
+
+  Extends `design-docs/isolation.md`, whose v1 deliberately does not confine in-process Python widgets. Related:
+  `../FEEDBACK/FEEDBACK-DESK-virtualized-file-system-access-for-widgets-jobs-transforms-and-pipelines-2026-11-24-1612.md`.
+
+  **Assessment so far (discussed, not decided or planned):**
+
+  1. Sandboxing means a separate process. An in-process "limited API" is only a convention. Python installed jobs,
+     tempui Python `Job`s, `DeskProc`s and Python transforms are in-process today.
+  2. Simplifying the filesystem and enforcing limits are separate jobs. A virtual filesystem API helps authors but can
+     be bypassed with `open()`; an OS sandbox enforces, but macOS Seatbelt allows or denies real paths and cannot remap
+     them. Offer both of: **API only** (default; nearly all direct file access denied; leaks least, but path-based
+     libraries do not work on project files) and a **staged directory** (private directory, inputs copied in, outputs
+     collected; normal file code works, at the cost of copying and sync rules; give it an uninformative real path).
+  3. Widget UI is the hard part. Suggested: a sandboxed widget has an HTML UI with an optional sandboxed Python or Rust
+     backend, and native Qt widgets stay a visibly trusted tier. Do not count on embedding another process's window in
+     the zoomable canvas on macOS.
+  4. One protocol (same operations, capabilities, errors) for HTML, Python and Rust, with thin clients. The Bridge is
+     already the choke point with per-instance credentials, and hmsvc services already use it from a Python subprocess.
+     Rust exists for installed jobs, not (per the design doc) as a widget kind.
+  5. Keep the set of sandboxes small: a few named profiles plus declared mounts (project read-only or read-write,
+     `.desk_temp`, scratch, blobstore, network).
+
+  **Suggested order:** design doc; Python Bridge client; Python jobs in a confined subprocess as the first end-to-end
+  proof (see parked TODO `6e51e9f`, below); virtual filesystem mounts; transforms and `DeskProc`s (`DeskProc`s need new API calls
+  first); widgets.
+
+  **Open question for the user (changes the project's size most):** is "HTML UI plus a sandboxed backend" acceptable for
+  new non-trusted widgets, or must native PyQt UI be sandboxable too?
+
+  **The parked spike, original text** (parked as a distraction from replacing these with DSLs, per Desk's
+  maintainer):
+
+  d35f298. Spike: run `kind: "python"` widgets, in-process transforms, python
+  installed jobs and tempui python `Job`s/`DeskProc` scripts out of
+  process, to learn what the proxy cost really is -- today they run in
+  Desk's own process with full access, so isolating them means a process
+  boundary and proxying their Qt UI. Timeboxed investigation, not a rewrite:
+  try one simple widget in a child process rendering through an existing Qt
+  embedding or remote-view mechanism, measure latency/complexity, list what
+  breaks (`current_context` hooks, signals, focus, file dialogs), and
+  recommend either a path forward or "keep python widgets as the trusted
+  tier." Depends on TODO `2924940`.
+
+  **The parked confinement runner, original text** (parked as a distraction from replacing these with DSLs, per
+  Desk's maintainer):
+
+  6e51e9f. Confined subprocess runner (`desk.confine`): one small interface for
+  "run this command confined to these paths with this network policy", with a
+  **macOS Seatbelt backend** (`sandbox-exec` profile generated per run --
+  deprecated but still functional and what comparable tools use). Use it for
+  hmsvc services and Rust installed jobs first (the only things that are
+  already subprocesses -- python installed jobs and tempui python `Job`s run
+  in-process today, see TODO `d35f298`). Cover
+  a profile that allows the project directory and `.desk_temp`, denies other
+  user files, and makes network opt-in; confirm behavior with real runs, not
+  assumed; a clear error when the sandbox itself fails to start. Design the
+  interface so a Linux backend (bubblewrap/Landlock) can slot in later without
+  changing callers. Depends on TODO `2924940`.

@@ -97,13 +97,16 @@ cases), roughly several times the Linux effort. macOS first.
 
 ## Order of work
 
+`6e51e9f`, `d35f298` and the wider sandboxing proposal are parked: Desk's maintainer
+has identified them as distractions from replacing these all with DSLs.
+
 1. **`929e730`** -- bind Bridge credentials to the calling instance (done).
 2. **`73e375f`** -- project-scoped path allow-lists for `desk.fs` and
    `desk.documents` (cheapest, covers threat (b) for html widgets and services).
-3. **`6e51e9f`** -- the confined subprocess runner, Seatbelt backend.
+3. **`6e51e9f`** (parked in `PARKINGLOT.md`) -- the confined subprocess runner, Seatbelt backend.
 4. **`172b236`** -- confine the `claude` subprocess (threat (c)).
 5. **`b195218`** -- scoped capabilities, approval flow and per-tier defaults.
-6. **`d35f298`** -- the out-of-process spike for python widgets, transforms and
+6. **`d35f298`** (parked in `PARKINGLOT.md`) -- the out-of-process spike for python widgets, transforms and
    in-process jobs (threat (a), the expensive part).
 7. **`be2ce4e`** -- the remote session daemon (a separate track that wants
    confinement on whatever machine hosts it).
