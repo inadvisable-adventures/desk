@@ -11614,16 +11614,6 @@ cc78e9d. Deprecation rewriters: preview, confirm and apply mechanical rewrites o
    external files, the file tree) keep working. Depends on TODO `2924940`'s
    tiers.
 
-172b236. Confine the `claude` subprocess: evaluate Claude Code's own sandboxing
-   option against a Seatbelt wrapper from TODO `6e51e9f`, building on the
-   existing scoped-session code (`ClaudeSession` `allowed_paths`, whose
-   `PreToolUse` hook is a real boundary only for the tools it covers --
-   Bash is deliberately excluded there). Decide which to use, wire it into
-   `ClaudeSession.start()`, and keep Desk's own MCP server and the tempui
-   channel working inside it. Verify with real sessions that an out-of-scope
-   read or write is actually denied under each permission mode, including
-   `bypassPermissions`. Depends on TODOs `2924940` and `6e51e9f`.
-
 b195218. Finer-grained Bridge capabilities: today a capability is a coarse
    string (`fs`, `documents`, `state`, ...). Add per-call scopes (e.g. `fs`
    limited to certain roots, `state` limited to certain keys), a user-approval

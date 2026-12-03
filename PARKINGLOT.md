@@ -1508,7 +1508,7 @@ This file captures thoughts and TODO items that arise during work on other thing
 
 - **Sandboxes for Desk-authored code** (user proposal, with TODO `d35f298`'s spike, moved here from `TODO.md`)
 
-  **Why parked:** Desk's maintainer has identified all of this (the proposal and both TODO items below) as
+  **Why parked:** Desk's maintainer has identified all of this (the proposal and the TODO items below) as
   distractions from replacing these all with DSLs.
 
   **The goal, from the user:** a set of sandboxes for Desk-authored code with various kinds of access to the filesystem
@@ -1574,3 +1574,16 @@ This file captures thoughts and TODO items that arise during work on other thing
   assumed; a clear error when the sandbox itself fails to start. Design the
   interface so a Linux backend (bubblewrap/Landlock) can slot in later without
   changing callers. Depends on TODO `2924940`.
+
+  **The parked `claude` confinement item, original text** (parked as a distraction from replacing these with DSLs,
+  per Desk's maintainer):
+
+  172b236. Confine the `claude` subprocess: evaluate Claude Code's own sandboxing
+  option against a Seatbelt wrapper from TODO `6e51e9f`, building on the
+  existing scoped-session code (`ClaudeSession` `allowed_paths`, whose
+  `PreToolUse` hook is a real boundary only for the tools it covers --
+  Bash is deliberately excluded there). Decide which to use, wire it into
+  `ClaudeSession.start()`, and keep Desk's own MCP server and the tempui
+  channel working inside it. Verify with real sessions that an out-of-scope
+  read or write is actually denied under each permission mode, including
+  `bypassPermissions`. Depends on TODOs `2924940` and `6e51e9f`.
