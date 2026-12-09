@@ -6,6 +6,641 @@ content-derived id (7 lowercase hex digits); ids carry no ordering
 information and are never reused or reassigned, even if an item is later
 reordered or its description edited.
 
+5b2daf2. COMPLETED: Video Timeline widget, four bugs filed together directly by
+   the user, investigate all before fixing any: (a) selecting a word/
+   phrase in the transcript (not just a bare click) should sync the
+   same way clicking it does -- for now, the earliest time among what's
+   selected is the point to sync to. (b) clicking different points in
+   the transcript doesn't always move the playhead in a reasonable
+   direction. (c) clicking on/near a peak in a waveform doesn't always
+   sync to that point -- sometimes noticeably off. (d) the viewer's own
+   slider doesn't seem scaled properly; it moves off the end.
+
+   [planned: video-timeline-viewer-sync-bugs-investigation.md (COMPLETED)]
+
+   Investigated 2026-11-25 (no fixes applied yet -- see the plan's own
+   Status section for why): (b) is CONFIRMED and reproduced directly
+   (no GUI needed) -- `_TranscriptToken` ranges are inclusive at both
+   ends (`start_ms <= ms <= end_ms`), so two tokens that touch at a
+   shared boundary timestamp (common for continuous speech -- whisper's
+   own adjacent sub-chunks) both match that `ms`; `next()`'s first
+   -match-wins semantics always resolves the tie toward the *earlier*
+   token regardless of which one was actually clicked, so the
+   highlight silently snaps backward once `_sync_viewer_to_query`'s own
+   `highlight_at(ms)` round-trips through `VideoTimelineWidget
+   ._on_query`. (a) is a real feature gap, not a hidden bug:
+   `_ClickableTranscriptView` only overrides `mousePressEvent` (the
+   press *point*); nothing listens for an actual selection (drag,
+   double-click-to-select-word, Shift+Arrow), so selecting a phrase
+   today does nothing beyond whatever the initial press point already
+   triggered. (c) and (d) have plausible, well-reasoned root-cause
+   candidates from code reading but need live/visual confirmation,
+   not just headless reasoning, before committing to a fix:
+   (c) a waveform bucket's drawn peak reflects the loudest sample
+   found anywhere across that bucket's own time span, but is drawn
+   (and seeks to) that bucket's *start*, not the true timestamp of
+   the loud moment within it -- for a long/zoomed-out file where each
+   bucket spans a meaningfully long span, clicking a visually-tall
+   peak can seek noticeably earlier than the sound it represents; this
+   is a resolution/granularity property of the bucketed representation,
+   not a coordinate-math bug (the pixel<->ms mapping itself checked out
+   exactly consistent between painting and click handling).
+   (d) the leading candidate is the native-control-under-canvas-zoom
+   desync category this project has already hit and documented before
+   (`LEARNINGS.md`'s combo-box investigation; `python-widget-conventions
+   .md`'s warning that a native `QComboBox`/`QTreeView` misbehaves
+   embedded in the Workspace Canvas's own zoom) -- `QSlider` is the one
+   still-native (not custom-painted) control in this viewer, unlike
+   `_WaveformView`/`_TimelineRuler`, which already sidestep this by
+   painting themselves. TODO `dd10108`'s own recent `setMaximumHeight
+   (18)` (to fix a *different* complaint, the handle's circular part
+   being obscured) is a plausible aggravating factor -- shrinking a
+   native control's own height can change how its style renders the
+   handle -- but likely not the sole cause on its own.
+
+   COMPLETED 2026-11-28 (picked back up on direct request): fixed all
+   four. (a)/(b): new `_token_covering` (half-open ranges except the
+   very last token) replaces the bare inclusive-both-ends `next()`
+   scan in `highlight_at`; `_ClickableTranscriptView` now also hooks
+   `selectionChanged` (`selection_changed_at`, `textCursor()
+   .selectionStart()` -- already "the earliest point" by Qt's own
+   definition regardless of drag direction) alongside the existing
+   plain-click signal, both routed to the same handler. Hit and fixed
+   a real `RecursionError` along the way: `_highlight_token`'s own
+   `setTextCursor()` call fires `selectionChanged` itself, which fed
+   straight back in -- fixed with a small re-entrancy guard
+   (`set_highlight_cursor`). (c): `desk.audio_waveform.compute_peaks`
+   now returns `Peak(value, offset_ms)` per bucket -- the real
+   timestamp of whichever sample produced the peak, not just its
+   magnitude -- and both `_WaveformView` copies (this widget's and
+   `desk_widgets/recordings/widget.py`'s own duplicate, since the
+   function is shared) draw/seek using that real offset instead of a
+   bucket index's nominal slot. (d): new custom-painted
+   `_PaintedSeekBar` replaces `_DetailMediaViewer`'s own `QSlider`
+   entirely -- the same category of fix `PaintedComboBox` already made
+   for the analogous native-control-under-canvas-zoom bug.
+   Tests: `verify_audio_waveform.py` grew from 12 to 16 checks (a
+   peak buried mid-bucket reports its own real timestamp, not the
+   bucket's start -- the direct proof for (c)'s fix);
+   `verify_video_timeline_widget.py` grew from 167 to 175 (the
+   touching-boundary repro now passing, a real drag-selection
+   reporting its own earliest token, peak-snapped `_ms_at_x`,
+   `_PaintedSeekBar`'s own press/move/release/disabled behavior);
+   `verify_recordings_widget.py` grew from 38 to 40 (the same
+   peak-snapping fix, since it shares `compute_peaks`). Full
+   `tests/verify/` suite re-run clean.
+   **Live verification not done for (c)/(d)** -- both fixes are
+   principled rather than guesses even without it (see the plan's own
+   per-bug Implementation notes for why), but real interaction is
+   still the only way to fully confirm either.
+
+27cd3ad. COMPLETED: Video Timeline widget, two more changes requested
+   directly by the user, following on from TODO `dd10108`. (1) The
+   embedded viewer's own file-open job should jump to the front of
+   `_MediaJobQueue`'s pending list, ahead of background duration
+   -probing/thumbnail-capture jobs already queued -- the user is
+   actively waiting on it, those aren't. (2) Longer audio files should
+   be shown (both the ruler's own waveform bars and the embedded
+   viewer's) at a lower level of detail -- it's not possible to show
+   20 minutes of fine waveform detail in a small, fixed pixel space
+   anyway, and reading a long file's entire raw PCM data just to
+   produce a low-res preview is wasteful.
+
+   [planned: video-timeline-queue-priority-and-waveform-detail-cap.md (COMPLETED)]
+
+   COMPLETED 2026-11-24: `_MediaJobQueue.submit(..., priority=True)`
+   inserts at the front of the pending list instead of the back;
+   `_load_row_into_viewer`'s own file-open job is the only caller that
+   passes it. `desk.audio_waveform.compute_peaks` (shared by this
+   widget's own ruler bars and `desk_widgets/recordings/widget.py`)
+   now caps how many frames it actually *reads* per bucket
+   (`_MAX_FRAMES_PER_BUCKET = 4096`, a `wave.setpos()` seek past the
+   rest instead of reading and discarding it) rather than reading a
+   bucket's own full span, which grows unboundedly with the file's own
+   length for a fixed bucket count -- a 20-minute recording's own
+   bucket would otherwise be tens of thousands of frames, ~100 MB of
+   raw PCM read-and-unpacked just to produce a few hundred output
+   floats. A short file (every existing fixture) never hits the cap at
+   all, so this is fully backward compatible; only a file long enough
+   for its own bucket span to exceed the cap gets the lower-detail
+   treatment.
+   Tests: new `verify_audio_waveform.py` (12 checks: basic
+   correctness, graceful `None` cases, multi-channel de-interleaving,
+   and the capped-read behavior proven directly -- a synthetic file
+   with a quiet leading window and a loud tail *within the same
+   bucket* confirms only the leading window is ever examined).
+   `verify_video_timeline_widget.py` grew from 158 to 167 (the
+   priority-queue ordering, both in isolation and through
+   `_load_row_into_viewer` itself). Full `tests/verify/` suite (273
+   non-`disabled_` scripts, +1 for the new file) re-run clean.
+   **Live verification not done** -- same reasoning as TODO `dd10108`'s
+   own Status section.
+
+dd10108. COMPLETED: Video Timeline widget, six related changes
+   requested directly by the user. (1) Load previews/metadata async in
+   a throttled queue, max four at a time, with placeholders shown
+   while waiting. (2) Add back real screen/camera thumbnails (first
+   frame, plus optional last, plus optional middle, each only if it
+   fits) -- shipped without them in TODO `73bf5ee` because grabbing a
+   real frame in-process is confirmed unsafe (segfault risk,
+   `LEARNINGS.md`) -- using the new queue from (1). (3) Shrink the
+   embedded viewer's own progress bar a bit; it didn't fit alongside
+   the "Sync Timeline" button and the slider's own handle was getting
+   obscured. (4) Cache thumbnails next to the metadata file and
+   reference them there. (5) Loading video/audio into the viewer uses
+   the queue+placeholder from (1) too. (6) Switching between table
+   rows shows the viewer up initially set to the same point in time as
+   the timeline playhead.
+
+   [planned: video-timeline-async-queue-thumbnails-and-viewer-polish.md (COMPLETED)]
+
+   COMPLETED 2026-11-24: `_MediaJobQueue` (new, generic: a zero-arg
+   callable per job, `submit()`/`release()`, at most `max_concurrent`
+   active) generalizes the existing duration-probing queue to also
+   throttle thumbnail-capture subprocesses and the viewer's own file
+   opens -- all three draw on the same QMediaPlayer-opening budget that
+   `LEARNINGS.md` already documents melting down past ~30 concurrent.
+   New `src/desk/video_thumbnail.py`: a standalone script (no
+   `desk.*` imports -- invoked by its own file path, `sys.executable
+   <file> ...`, not as a package module) that plays a real file in a
+   disposable child process and seeks to up to 3 targets, saving each
+   frame it gets; a crash there only kills the child. Not `ffmpeg` (per
+   `PARKINGLOT.md`'s own leading idea) -- not a dependency this project
+   can assume is installed (`desk.speech`'s own docstring already says
+   so). New `desk.media_metadata.store_thumbnail`/`thumbnail_path`
+   colocate a thumbnail PNG with wherever a file's own `.deskmetadata`
+   sidecar lives/would live; the capture result is referenced by
+   filename in that same tag (`{"thumbnails": {"first": "...",
+   ...}}`), so a later run loads straight from the cache, no
+   subprocess at all. `Track.thumbnails` (a dict, not a positional
+   tuple -- which labels are present can vary) + `_paint_thumbnails`
+   lay out however many of up to 3 captured frames fit, "first" then
+   "last" then "middle" in priority when space is short, always drawn
+   chronologically left-to-right. `_DetailMediaViewer` gained a
+   "Loading…" placeholder page (`show_loading`, shown before a
+   `set_file()` call is even submitted to the shared queue) and a
+   `load_finished` signal (releases the caller's queue slot once the
+   open is actually done); `set_file()` now takes `position_ms`,
+   seeked once the file is actually ready (`mediaStatusChanged`), not
+   before -- this is what makes (6) true even though the open itself
+   is now deferred. The transport row split in two (play/slider/time,
+   then Sync Timeline below) and the slider got a shorter
+   `setMaximumHeight`, fixing (3).
+   **Known, accepted tradeoffs** (effort-scoped, documented in the
+   plan): a job still queued (not yet started) for an entry that then
+   disappears isn't surgically cancelled (the generic queue only holds
+   opaque closures, not per-job keys) -- it just runs later and fails/
+   no-ops gracefully, wasted but not wrong; rapid row-flipping before a
+   queued viewer load resolves can submit a duplicate load, and (rarer)
+   can under-count the shared queue's own active total by one until
+   that viewer is used again, since `_DetailMediaViewer` tracks only
+   one pending-load's worth of state at a time.
+   Tests: `verify_video_timeline_widget.py` grew from 120 to 158 checks
+   (the queue's own throttling, `video_thumbnail.build_argv`, the
+   thumbnail-process-finished coordination logic against synthetic
+   output files -- no real decoding, same posture every other test
+   here already takes -- cache-hit loading, ruler layout/priority at
+   1/2/3-thumbnail widths). `verify_media_metadata.py` grew from 29 to
+   36 (store_thumbnail/thumbnail_path, adjacent and fallback). Found
+   and fixed along the way (`LEARNINGS.md`): painting the ruler
+   anywhere in this test file now incidentally requests a real
+   thumbnail capture for any screen/camera track, which was spawning
+   real background subprocesses that outlived (and then crashed
+   against) an already-closed widget -- fixed by patching the
+   triggering method out at the class level for this whole test file,
+   verifying the real subprocess-coordination logic directly/
+   synthetically instead. Full `tests/verify/` suite (272
+   non-`disabled_` scripts) re-run clean.
+   **Live verification not done** -- same reasoning as TODO `67fb7cd`'s
+   own Status section; real thumbnail capture against a real recording
+   especially needs eyes on it, not just headless checks against
+   synthetic output files.
+
+5c6110a. COMPLETED: Video Timeline widget: two-way timeline/viewer
+   position sync, requested directly by the user. (1) A "Sync
+   Timeline" button on the embedded player moves the *timeline*
+   position to match the viewer's own current playback position
+   (file-kind rows only -- a transcript has no single continuous
+   position to sync from). (2) The opposite direction: when the
+   timeline moves while a row is selected, the viewer's position
+   updates to match -- reseeking in place (no reload) if it's still
+   the same recording, loading whatever's newly active otherwise. (3)
+   Applies to transcripts too: "playback" is highlighting individual
+   words (`desk.transcript_pool.Segment.parts`) or whole phrases when
+   no finer data exists, and clicking a word/phrase selects it and
+   moves the timeline to its own time.
+
+   [planned: video-timeline-sync-button-and-two-way-position-sync.md (COMPLETED)]
+
+   COMPLETED 2026-11-24: `DetailRow` gained a `track: Track | None`
+   field (the active `Track` itself, file or transcript alike --
+   compared by identity, since it's long-lived/cached across
+   `refresh()`, to tell "still the same recording" from "a different
+   one"). New `VideoTimelineWidget._load_row_into_viewer(r, ms,
+   reseek_only=...)` is shared by `_on_detail_row_selected` (always a
+   full load, at the query point's own offset) and the new
+   `_sync_viewer_to_query` (called from `_on_query`; reseeks/
+   re-highlights in place when `r.track is self._viewer_track`,
+   otherwise loads). `_DetailMediaViewer` gained a "Sync Timeline"
+   button (`sync_requested`), `seek_to`/`current_position_ms`, and a
+   `_ClickableTranscriptView` (`position_clicked`, a character offset)
+   feeding a `_TranscriptToken` list built in `set_transcript` -- one
+   token per `Segment.parts` entry when any exist, the whole segment
+   otherwise (`segment_covering`'s own "prefer parts" rule, applied the
+   same way here). `highlight_at(ms)` moves the highlight without
+   rebuilding the text; clicking a token emits `playhead_time_requested`
+   with its own absolute start time. Both new signals carrying an
+   absolute ms are `pyqtSignal(object)`, not `pyqtSignal(int)` --
+   hit the exact 32-bit-wraparound bug `LEARNINGS.md` already
+   documents for `_TimelineRuler.query_requested` directly while
+   writing the first version of this (a test caught it: the emitted
+   `ms` silently wrapped to a small positive int), then fixed it the
+   same way that entry describes.
+   Tests: `verify_video_timeline_widget.py` grew from 120 to 139
+   checks (reseek-vs-reload on a timeline move within/outside the
+   current recording's span, Sync Timeline's math and transcript
+   no-op, word-level vs. whole-segment highlighting, click-to-select
+   reporting the right absolute time, the signal-type regression
+   itself). Full `tests/verify/` suite (272 non-`disabled_` scripts)
+   re-run clean.
+   **Live verification not done** -- same reasoning as TODO `67fb7cd`'s
+   own Status section.
+
+e16114d. COMPLETED: Video Timeline widget: redo how transcripts are
+   shown, requested directly by the user. Conceptualize a transcript
+   first as a single file, like every other kind, rather than strictly
+   as individual "phrases": (1) in the ruler, paint the transcript
+   track's own full start..end span at 50% opacity (same bar treatment
+   every other kind gets), with each individual phrase (segment)
+   overlaid solid/full-opacity with its words, as already done. (2) In
+   the detail table, the Details column for a transcript row is now
+   `name@time` (the file identified like any other kind, qualified by
+   the active phrase's own time) instead of the phrase's raw text. (3)
+   The embedded viewer, which has no file to play for a transcript row,
+   now shows the *whole* session's transcript text with that phrase
+   highlighted and scrolled into view, instead of just clearing with
+   "no media file."
+
+   [planned: video-timeline-transcript-as-single-file.md (COMPLETED)]
+
+   COMPLETED 2026-11-24: New `DetailRow` dataclass (replacing the old
+   bare 5-tuple `_row_for_kind`/`_set_detail_rows` shape) carries a
+   transcript row's whole `segments` tuple plus the one `Segment`
+   active at the query point, alongside the existing `path` (file
+   kinds). `_DetailMediaViewer` gained a third `_media_stack` page,
+   `_transcript_view` (a `QPlainTextEdit`), and `set_transcript(
+   segments, highlight, label)`: renders every segment as its own
+   timestamped line (same format as `desk_widgets/recordings/widget
+   .py`'s own `_load_transcript`) and highlights+scrolls to the active
+   one via a `QTextEdit.ExtraSelection` (per `LEARNINGS.md`'s own note
+   on `QPlainTextEdit.setExtraSelections`' real argument type).
+   `_TimelineRuler.paintEvent`'s transcript branch now fills the
+   track's own `start_ms..end_ms` span with a copy of the row's color
+   at alpha 128 before overlaying each segment's existing solid bar --
+   a copy, not a mutation of the shared per-kind `QColor`, so the
+   full-opacity segment fills right after aren't affected.
+   Tests: `verify_video_timeline_widget.py` grew from 111 to 120 checks
+   (Details column format, `set_transcript` called with the right
+   segments/highlight/label on real row selection, the viewer's own
+   full-text + single-highlighted-line + disabled-transport behavior,
+   `clear()` resetting it). Full `tests/verify/` suite (272
+   non-`disabled_` scripts) re-run clean.
+   **Live verification not done** -- same reasoning as TODO `67fb7cd`'s
+   own Status section (a canvas interaction/visual check only the user
+   can make); the placed instance (`28c96d12`) will show `[STALE]`.
+
+2d6f8bd. COMPLETED: Video Timeline widget's embedded detail viewer
+   (`_DetailMediaViewer`, TODO `a28aa17`): requested directly by the
+   user to get "similar functionality" to what TODO `67fb7cd` just
+   added to the Recordings widget -- a full-file audio waveform with a
+   playback cursor in place of a blank area for an audio row, and live
+   playhead dragging (the slider only seeked on release before).
+   Unlike the Recordings widget, this one's periodic `refresh()`
+   doesn't need a root-cause fix for a reset-every-~10s bug --
+   `_set_detail_rows` already restores the selected row with
+   `blockSignals`, so a routine table rebuild never re-fires
+   `_on_detail_row_selected` in the first place.
+
+   [planned: video-timeline-detail-viewer-waveform-and-live-playhead.md (COMPLETED)]
+
+   COMPLETED 2026-11-24: Duplicated `_WaveformView` from
+   `desk_widgets/recordings/widget.py` into `video_timeline/widget.py`
+   (same "duplicate the small Qt widget class, share only the non-Qt
+   `desk.audio_waveform.compute_peaks` logic" shape `_VideoSurface`
+   already uses across three widgets). `_DetailMediaViewer` gained a
+   `_media_stack` swapping it in for `_VideoSurface` on an audio row's
+   `set_file()` (now takes the row's `kind` too) and wired
+   `sliderMoved`/`seek_requested` to a live `setPosition()` seek, same
+   as the Recordings widget's own fix.
+   Tests: `verify_video_timeline_widget.py` grew from 101 to 111 checks
+   (waveform display on `set_file`, media-stack page selection by
+   kind, signal wiring, `_WaveformView._ms_at_x` math) -- the existing
+   `set_file` mock in the row-selection tests updated for the new
+   `kind` argument. Full `tests/verify/` suite (272 non-`disabled_`
+   scripts) re-run clean.
+   **Live verification not done** -- same reasoning as TODO `67fb7cd`'s
+   own Status section (a canvas interaction only the user can make).
+
+67fb7cd. COMPLETED: Recordings widget (`desk_widgets/recordings/widget.py`): three
+   changes requested directly by the user. (1) Show a full waveform
+   (not a short window) with a playback cursor for audio-file previews,
+   instead of just a bare slider. (2) The current video/audio frame
+   should stay visible while paused -- root-caused to the periodic
+   `refresh()` (every `REFRESH_INTERVAL_MS`) re-selecting the
+   already-current row, which falls into the same `setSource()`/
+   `clear()` path as a genuinely new selection, resetting playback to
+   position 0 and blanking the video frame roughly every 10s even while
+   paused. (3) Don't reset to the start every ~10s (same root cause as
+   (2)) -- playback should run uninterrupted until the user explicitly
+   pauses -- and allow live playhead dragging (today the slider only
+   seeks on release, not while being dragged). Prioritized to the top.
+
+   [planned: recordings-widget-waveform-and-live-playhead.md (COMPLETED)]
+
+   COMPLETED 2026-11-24: `_show_entry()` now short-circuits when the
+   newly-selected `Entry` is value-equal (frozen-dataclass `==`,
+   including `timestamp_ms`) to `self._current` -- fixing the periodic
+   `refresh()` resetting playback and blanking a paused frame every
+   ~10s (items 2 and 3's first half). Added `_WaveformView` (full-file
+   peak waveform + position cursor, mouse press/drag seeks live) and a
+   `_media_stack` that swaps it in for audio / `_VideoSurface` for
+   video (item 1); `desk.audio_waveform.compute_peaks` extracted from
+   `video_timeline/widget.py`'s own private `_compute_waveform_peaks`
+   (now an alias) so both widgets share it, same precedent as
+   `recording_catalog`'s own `Entry`/`scan`. The slider's own
+   `sliderMoved` and the waveform's `seek_requested` both now call
+   `setPosition()` live while dragging, not just on release (item 3's
+   second half). Did not add any new frame-capture trick for the
+   never-yet-played initial black state -- tried verifying a lower-risk
+   `setSource()`+`setPosition(0)` idea directly first, found the
+   headless probe inconclusive (new `LEARNINGS.md` entry), and left it
+   out rather than ship something unverified next to this exact
+   codebase's own documented `QMediaPlayer`/`QVideoSink` segfault
+   history.
+   Tests: `verify_recordings_widget.py` grew from 27 to 38 checks; full
+   `tests/verify/` suite (272 non-`disabled_` scripts) re-run clean.
+   **Live verification not done** -- see the plan's Status section; ask
+   the user to exercise the widget directly.
+
+a28aa17. COMPLETED: Video timeline widget: the readout's clickable file link (TODO `73bf5ee`)
+   didn't surface a preview for the user live. Replace it with a taller
+   bottom area split in half -- a metadata table (left) of what's active
+   per kind at the queried point, and an embedded media viewer (right)
+   that plays whichever file-kind row is selected, instead of handing
+   off to a separate `video_player` instance. Requested directly by the
+   user. Prioritized to the top.
+
+   [planned: video-timeline-widget-detail-panel.md (COMPLETED)]
+
+   COMPLETED 2026-11-24: `desk_widgets/video_timeline/widget.py` gained
+   `_VideoSurface`/`_DetailMediaViewer` (a trimmed, duplicated copy of
+   `video_player`'s own safe-embedding playback pattern -- `QVideoSink`
+   + manual `QPainter` paint, captured-resources teardown) and a
+   `QTableWidget` (`Kind | Details | Start | Duration`, one row per
+   `TRACK_KINDS`) replacing the old `_readout` label. Selecting a row
+   loads its file into the viewer paused; a transcript/`(none)` row
+   clears it with a message instead. Selection survives the periodic
+   `refresh()` table rebuild (kind-to-row-index is fixed, so the same
+   index is restored after rebuilding, signals blocked so it doesn't
+   re-trigger a reload). Layout stretch: ruler `2`, the table+viewer
+   row `1`, each with a 180px minimum, in place of the old two
+   non-stretching `QLabel`s.
+   Tests: `verify_video_timeline_widget.py`'s link-click checks
+   rewritten against the table/viewer (row selection calling into the
+   viewer, a transcript/`(none)` row clearing it, selection surviving a
+   `refresh()`, the Start column's `~` marker) -- 101 checks, up from
+   95, all passing. Full `tests/verify/` suite (272 scripts) re-run
+   clean.
+   **Live verification did not complete.** The already-placed instance
+   (`28c96d12`) picked up the edit as `[STALE]`, but accepting that
+   rebuild is a canvas click only the user can make -- no MCP tool
+   exposes it. Headless verification (above) is real but doesn't
+   confirm the half/half layout, selection highlighting, or playback
+   actually look/work right on screen; told the user to click
+   `[STALE]` so they can confirm live.
+
+c8a362c. COMPLETED: Generic media metadata service. Every media file may have a `<name>.deskmetadata` JSON sidecar
+   (`{filename, filesize, tags}`), placed next to the file when that location is writable with room to
+   spare, otherwise at `.desk_temp/metadata/<hash of the absolute directory>/<name>.deskmetadata`. The
+   stored filesize is the staleness check. One module (`desk.media_metadata`) is the preferred way for
+   Python code; the same get/set is exposed as MCP tools and a `desk.metadata.*` Bridge API (capability
+   `metadata`). Tags are untyped at the API. A new tempui doc specifies the format and the
+   Desk-standard tags. Migrates the `.frame0_ms` sidecars (recording start) and Video Timeline's
+   duration probing (cached as tags, which also avoids probing at all on reload). [planned: media-metadata-service.md]
+
+9a5c105. COMPLETED: Video timeline widget: introduce "sessions" -- named, user-designated time
+   ranges over the recording timeline, shared project-level data (not tied to one
+   widget instance), with tools in the widget to create/update/rename/delete a
+   session's extent, and a picker to switch between showing every recording
+   (today's only mode) and showing just one session (only overlapping
+   recordings, zoomed to its exact bounds). Requested directly by the user.
+   Prioritized to the top. Needs a plan before implementing -- see
+   plans/video-timeline-widget-sessions.md.
+
+   [planned: video-timeline-widget-sessions.md (COMPLETED)]
+
+   COMPLETED 2026-11-23: new `src/desk/video_sessions.py` (`Session`,
+   `load_sessions`/`save_sessions` against one shared, atomically-written JSON
+   file, `.desk_temp/video-timeline-sessions.json` -- the same directory
+   `recordings/`/`transcript-pool/` already live in). `desk_widgets/
+   video_timeline/widget.py`: a session picker (`PaintedComboBox`) plus New
+   Session/Update Bounds/Rename/Delete buttons; creating or updating a
+   session's extent captures the widget's own *current view* (box-zoom to the
+   desired range first) rather than needing a third drag gesture; picking a
+   real session filters every row's tracks to just the ones overlapping its
+   `[start_ms, end_ms]` (a still-"measuring…" track counts by its own
+   `start_ms` alone) and zooms the view to it exactly; picking "(All
+   recordings)" clears the filter and re-fits, same as the existing "Fit All"
+   button. Delete confirms through the existing popup-opener service
+   (`current_context.get_popup_opener()`, the same pattern `widgets/
+   state_manager/widget.py`'s own `_confirm` helper already uses), not a bare
+   `QMessageBox`. Widget-local storage now also persists which session (if
+   any) was active, alongside the view window TODO `ffe443b` already
+   persisted. A session deleted from under one instance by another falls back
+   to "(All recordings)" cleanly on that instance's next refresh.
+   Tests: `verify_video_sessions.py` (11, new, the module alone). `
+   verify_video_timeline_widget.py` grew from 71 to 95 checks (the picker's
+   default state, create/update/rename/delete each round-tripping through
+   `load_sessions` on a fresh instance including the cancel path, the overlap
+   filter's "still-measuring counts by start_ms alone" rule, an
+   empty-overlap session's own banner message, the vanished-session
+   fallback, and widget-local storage round-tripping the active session
+   alongside the view). `verify_no_raw_qcombobox.py` re-run clean (the new
+   picker is a `PaintedComboBox`). Full `tests/verify/` suite (258 scripts)
+   re-run clean.
+   **Live verification did not complete.** Placing a fresh instance against
+   this project's own real recordings directory -- by this point 67 files,
+   ~2.7 GB, accumulated over this whole session's testing and actual
+   recorder use -- left every `mcp__desk__*` call unresponsive
+   (`GuiBridge: GUI thread did not respond in time`) for several minutes
+   straight, with no crash and no new `desk.log` activity; not force-quit or
+   further diagnosed. Not caused by this item's own code as far as
+   investigated (the session filter doesn't reduce how many duration-probing
+   players `refresh()` spins up -- it still builds a `Track` for every
+   scanned entry before filtering) -- most likely the same pre-existing,
+   no-cap-on-concurrent-`QMediaPlayer`s design `_build_file_track` has had
+   since TODO `ffe443b`, just never exercised at real-world scale until now.
+   Parked in `PARKINGLOT.md` for proper investigation rather than a reactive
+   guess under time pressure.
+
+73bf5ee. COMPLETED: Video timeline widget: mouse tool modes, moving ruler ticks, clickable file
+   links, and static bar previews (requested directly by the user after TODO
+   `ffe443b`). Five additions to `desk_widgets/video_timeline/`:
+   1. Two mouse tool modes: Pan/Zoom (today's drag-pans/wheel-zooms default) and
+      Box Zoom (drag draws a selection rectangle; release zooms the view to it;
+      the box itself is never persisted or redrawn afterward).
+   2. Explain the `~` marker to the user directly, and make it self-explanatory
+      in the UI (a caption, not just a lone symbol).
+   3. Ruler ticks move with pan/zoom (fixed "nice" time intervals, not fixed
+      pixel fractions of the view with only their labels updating).
+   4. A matched file-kind recording's name in the point-query readout becomes a
+      clickable link (`current_context.get_centered_widget_opener()`, already
+      exists for exactly this) that opens it in a `video_player` instance.
+   5. Static, by-type bar previews once a bar is wide enough to show them: a
+      low-res waveform (audio, via `wave`), first/last video frame (reusing the
+      existing duration-probing `QMediaPlayer`, last frame optional per the
+      user's own wording), truncated words per transcript segment.
+   Prioritized to the top (direct, live request). Needs a plan before
+   implementing (real design/risk, not a small patch) -- see
+   plans/video-timeline-widget-interaction-and-previews.md.
+
+   [planned: video-timeline-widget-interaction-and-previews.md (COMPLETED)]
+
+   COMPLETED 2026-11-23: four of the five shipped; the video-thumbnail one
+   (5b) did not, for a real safety reason -- see below. `desk_widgets/
+   video_timeline/widget.py`: two toolbar buttons (`Pan`/`Box Zoom`,
+   `_TimelineRuler.set_tool_mode`) change what a drag means (pan the view vs.
+   draw a never-persisted selection rectangle that zooms to itself on
+   release); a plain click always queries in either mode, unchanged.
+   `_nice_tick_interval_ms` replaces the old fixed-fraction ticks with a
+   ladder of round human intervals, so gridlines now sit at fixed moments in
+   time and visibly move with pan/zoom instead of only their labels
+   updating. The point-query readout is now rich text: a matched file-kind
+   recording's name is a clickable link (`current_context
+   .get_centered_widget_opener()` -- already existed for exactly this, no
+   new hook needed) that opens it in a `video_player` instance; an
+   approximate (`~`) track's entry says so in words, and an always-present
+   legend line explains the `~` marker directly rather than leaving it a
+   bare symbol. Audio bars show a real low-res waveform (`wave`/`struct`,
+   cached on the `Track`, computed only once a bar clears a legibility
+   width floor); transcript segment bars show truncated words
+   (`QFontMetrics.elidedText`) under the same floor.
+   **Video first/last-frame thumbnails (5b) were not shipped**: confirmed
+   directly, twice, that calling `.play()` on a real `QMediaPlayer` purely
+   to grab one `QVideoSink` frame is not safe in this environment -- a real
+   recording either delivered zero frames after several genuinely
+   -progressing seconds of playback, or segfaulted the whole process
+   outright. The capture/cache/paint coordination logic
+   (`_on_thumbnail_frame`, `Track.thumbnail`) is implemented and tested
+   against a synthetic frame but never wired to a real player; `PARKINGLOT.md`
+   has the finding and the leading next-step idea (a separate-process
+   snapshot). Also found and fixed along the way (both in `LEARNINGS.md`):
+   a quoted (forward-reference-style) dataclass field annotation containing
+   anything but a bare dotted name crashes `@dataclass` itself when the
+   class's own module isn't registered in `sys.modules` -- exactly how this
+   project's own widget loader works, so this would have broken the widget
+   in the real app, not just a test; caught before shipping by testing
+   against that exact load path.
+   Tests: `verify_video_timeline_widget.py` grew from 38 to 71 checks
+   (nice-interval math, tool-mode switching and box-zoom geometry, the
+   readout's link href and the opener being called with the right
+   widget_id/path with and without one registered, the waveform cache
+   populating once and being reused, transcript elision not raising at
+   either width, and the thumbnail coordination logic's two "already torn
+   down" safety paths via a synthetic frame). Full `tests/verify/` suite
+   (258 scripts) re-run clean. Headless-verified and placed live against
+   this project's own real, growing recordings: confirmed the toolbar
+   modes, moving real-time-labeled ticks, the `~` legend, and a real
+   waveform rendered from a real WAV file, all correct; did not confirm
+   wheel-zoom/drag-pan/box-zoom/query-click *interaction* live (no
+   synthetic input available to this agent, same gap noted in `9493c8d`).
+   One live-only finding: constructing this widget against this project's
+   own (by now large) accumulated `.desk_temp/recordings/` was slow enough
+   once to trip `GuiBridge`'s 5s timeout on a *different*, unrelated MCP
+   call made shortly after -- not a hang (it resolved on its own within
+   ~20s), not investigated further.
+
+ffe443b. COMPLETED: Revise the video timeline widget (`desk_widgets/video_timeline/`, built for
+   TODO `9493c8d`) per the user's own updated spec, given live via a recorded voice
+   note (`.desk_temp/timecoded-transcripts/rec-1795481466939-18e7.txt`): an overview
+   of *every* existing recording, not a single pick per kind.
+   - Show every screen/camera/audio recording and every transcript session that
+     exists (via `desk.recording_catalog.scan`) on one real timeline at once --
+     replace the four `PaintedComboBox` pickers (one entry at a time) with the
+     full set, still grouped into the same four rows (Screen/Camera/Audio/
+     Transcript) but each row holding one bar per recording of that kind, each
+     positioned/sized by its own real start/end time.
+   - Remove the preview/playback mode entirely for now: no `Play` button, no
+     `QMediaPlayer`-driven video surfaces, no shared playhead advancing
+     anything. Explicitly deferred ("something we eventually want"), not
+     dropped -- keep the alignment/duration-probing machinery
+     (`effective_start_ms`, a `QMediaPlayer` used only to learn `durationChanged`)
+     since the bars still need real spans; just don't expose transport controls
+     or a visible decoded frame.
+   - Add zoom and pan on the timeline itself, independent of the Workspace
+     Canvas's own canvas-level zoom (same category of thing as the zoom/pan
+     idea already parked for the SVG Viewer widget in `PARKINGLOT.md`) --
+     the view window (not the full data extent) is what `ms_to_x`/`x_to_ms`
+     scale against now.
+   - At any given point on the timeline, show what each row's active
+     recording is there (a hover/click readout naming the recording(s) live
+     at that point) -- not millisecond-precise, and not tied to playback.
+   - Not expected to need to handle a large number of recordings well (the
+     user's own words: "there shouldn't be so many recordings that that is a
+     mess") -- no virtualization/pagination needed, a plain loop over
+     `scan()`'s results is fine.
+   Prioritized to the top (the user asked for this directly, live). Needs a
+   fresh plan before implementing -- this is a substantial enough change in
+   direction from `9493c8d`'s own plan to warrant one, not just patched in
+   place. `9493c8d` itself stays `COMPLETED` as an accurate record of what
+   was actually built then, not marked `SUPERSEDED` -- most of its
+   underlying work (the `recording_catalog` extraction, the alignment
+   helper, the `_SAFE_PX` clamp fix) carries over into this revision rather
+   than being thrown away.
+
+   [planned: video-timeline-widget-overview-revision.md (COMPLETED)]
+
+   COMPLETED 2026-11-23: `desk_widgets/video_timeline/widget.py` rewritten: drops
+   the four pickers and the whole playback mode (no `QVideoSink`/`QAudioOutput`
+   anywhere); `_TimelineRuler` now shows every recording of each kind at once
+   (`dict[str, list[Track]]`), with a separate view window
+   (`_view_start_ms`/`_view_end_ms`) distinct from the full data extent so zoom
+   (mouse wheel, centered on the cursor, clamped to `_MIN_VIEW_SPAN_MS`/
+   `_MAX_VIEW_SPAN_MULTIPLIER`) and pan (click-drag past a small threshold) are
+   meaningful; an `_auto_fit` flag keeps the view following the data extent as
+   async durations resolve, until the user zooms/pans or restores a saved view.
+   `refresh()` caches resolved `Track`s by `(kind, name, session)` so the 10s
+   auto-refresh doesn't re-probe every recording's duration repeatedly. A plain
+   click (not a pan-drag) sets a query point; a label names what's active there
+   per row (the covering transcript segment's own text, for that row). Duration
+   probing uses a bare `QMediaPlayer` with no sink/output at all (lighter, and
+   needed now that many can be alive at once). Widget-local storage persists the
+   view window, not any pick. `effective_start_ms`, `Track`, `segment_covering`,
+   and the `_SAFE_PX` clamp all carry over from `9493c8d` unchanged in spirit.
+   Two real bugs found and fixed during this work, both now in `LEARNINGS.md`:
+   (1) the very first view-fit happened before any file-kind track's duration
+   had actually resolved asynchronously, under-sizing the view forever -- fixed
+   by the `_auto_fit` mode described above; (2) `pyqtSignal(int)` silently wraps
+   an epoch-ms value past the 32-bit C `int` range instead of raising, corrupting
+   the clicked query position with no error at all -- fixed by `pyqtSignal(object)`.
+   Tests: `verify_video_timeline_widget.py` rewritten (38 checks: multi-entry
+   scanning, caching/identity across `refresh()`, the auto-fit widening behavior,
+   zoom-centered-on-cursor and its clamps, pan vs. click-to-query disambiguation,
+   the `pyqtSignal(object)` integrity check, the query readout's containment
+   logic, widget-local storage, and a subprocess-based crash-safety repro for the
+   `_SAFE_PX` clamp -- confirmed each of the three real bugs' own regression
+   checks actually fail against the pre-fix code, not just pass against the fix).
+   `verify_recording_catalog.py`/`verify_recordings_widget.py`/
+   `verify_no_raw_qcombobox.py` re-run clean (untouched by this revision). Full
+   `tests/verify/` suite (258 scripts) re-run clean. Headless-verified and placed
+   live against this project's own real, still-growing recordings (including an
+   actively in-progress one): confirmed real multi-recording scanning/alignment/
+   coloring, and confirmed a seeded (`desk_place_widget`'s `state`) zoomed view
+   window restores and renders correctly. Not yet exercised live: a real mouse
+   wheel-zoom or click-drag-pan or query click (no synthetic input injection
+   available to this agent -- `PARKINGLOT.md`'s parked item), only their
+   headless/seeded-state equivalents.
+
 d95a323. COMPLETED: DeskRecorder streams a low-fps (~2fps) JPEG preview frame per video feature (screen/camera) back to Desk over the existing control socket (`desk.recorder_protocol`), tapping the `QVideoSink` its own `VideoFeature` pipeline already has wired to the same `QMediaCaptureSession` driving its `QMediaRecorder` (currently used only for stall detection). Lets `desk_widgets/video_preview/widget.py` show what DeskRecorder is actually capturing instead of opening an independent `QCamera`/`QScreenCapture` session in Desk's own process, which hit exactly the permission problem DeskRecorder.app was built to solve (TODO `b9689cd`) the moment it was tried live. Confirmed the in-progress recording file itself can't be read instead (`moov atom not found` while DeskRecorder is still writing it). Prioritized to the top.
 
    [planned: deskrecorder-live-preview-frames.md (COMPLETED)]
@@ -11479,7 +12114,7 @@ d5744c8. COMPLETED: Code editor improvements: (a) syntax-highlighting colors fro
 
    COMPLETED 2026-10-15: `legible_on_dark` lexer remap, find box/Next/Previous/Cmd+F in `widgets/editor/widget.py`, `verify_editor_find.py`; headless-verified, visual check skipped.
 
-0593797. Replace the blocking `.gitignore` QMessageBox prompts (the `desk_widgets/` build-cache and
+0593797. COMPLETED: Replace the blocking `.gitignore` QMessageBox prompts (the `desk_widgets/` build-cache and
    `desk-installed-jobs/` rust-target ones) with a new kind of Desk notification, "Update
    .gitignore?", with buttons Yes, More info and the existing ✕ dismiss, so the user can follow up
    at their own pace. The banner may be larger than other notifications so it stays interactible.
@@ -13199,3 +13834,103 @@ a63e115. COMPLETED: notify an expert step 3/3: `claim_report_announcements` (ban
 ffd183b. COMPLETED: MCP tools `desk_list_hmsvcs` and `desk_call_hmsvc` so agents can call the current project's hmsvcs in the hosting Desk (one HTTP request to a running service by name; no host/port from the agent, redirects not followed, bodies capped, error statuses returned as results; does not start stopped services). `src/desk/hmsvc_call.py`, docs in `tempui-hmsvc.md`, tag `desk_call_hmsvc: agents call services #506728`. Verify 36 checks plus a manual run against a real FastAPI service. [planned: mcp-call-hmsvc.md]
 
 de16076. COMPLETED: moved the tempui changelog (`CURRENT_TAGS`, `_BREAKING_CHANGES`, `_NEW_FEATURES`) and the 20 long `_*_DOC` text constants out of `src/desk/temp_ui.py` into `src/desk/tempui_content/` (json changelog entries `{tag, monthstamp, description[, breaking]}` split into `2026-09|10|11.json`; one `.md` per doc, byte-identical), loaded and validated by `desk.tempui_content` when `desk.temp_ui` is imported; `SPLIT_DOC_CONTENT` is built from it. New changes add their own file via `scripts/new_tempui_changelog_entry.py`. `development-process.md` updated. Old and new dicts verified identical; loader verify 40 checks. Not moved: `DOC_TEMPLATE` (as asked) and the two build scripts. [planned: tempui-content-directory.md]
+
+9493c8d. COMPLETED: Video timeline widget, read-only view: a widget that lays out a recording
+   session's desktop/window video, camera video, audio and transcript on a
+   shared timeline, aligned by when each was actually recorded, not simple
+   concatenation. Build directly on existing recording infrastructure: a
+   session's own `screen-*.mp4`/`camera-*.mp4` outputs and the shared
+   timecoded transcript pool (`desk_recorder_control`/`desk_recorder_status`,
+   `desk_read_transcript`; see `.desk_temp/recording-discussion.2026-11-19.md`'s
+   spike for what's already recorded and how sources are aligned by shared
+   start timestamp today). From the video-timeline-widget idea parked in
+   `PARKINGLOT.md` (dropped via a Scratch note). `kind: "python"` widget, so
+   follow `python-widget-conventions.md` (no raw `QComboBox`, etc.) and
+   `CLAUDE.md` (non-selectable labels). No DSL/compositing work here — that's
+   TODO `5e747da`/`aa42619`.
+
+   [planned: video-timeline-widget-readonly-view.md (COMPLETED)]
+
+   COMPLETED 2026-11-23: `desk_widgets/video_timeline/` (new project widget: four
+   `PaintedComboBox` pickers for Screen/Camera/Audio/Transcript, a custom-painted
+   multi-track `_TimelineRuler`, true-time alignment via `effective_start_ms`
+   (`<path>.frame0_ms` sidecar, falling back to file mtime with a visible "~" when
+   missing), a shared epoch-ms playhead driving `QMediaPlayer`/`_VideoSurface`
+   preview panes and transcript-segment highlighting). Extracted `src/desk/
+   recording_catalog.py` (`Entry`/`scan`) out of `desk_widgets/recordings/widget.py`'s
+   own private copy so the new widget doesn't hand-roll a third one; that widget now
+   imports it, behavior unchanged. Not agent-visible, so no tempui changelog entry.
+   Two `LEARNINGS.md` entries added (the `frame0_ms`-sidecar alignment approach was
+   already written up for TODO `d95a323`; new one: `QPlainTextEdit.setExtraSelections`
+   takes a `QTextEdit.ExtraSelection`, not a `QPlainTextEdit.ExtraSelection`, which
+   doesn't exist).
+   Tests: `verify_recording_catalog.py` (12, new), `verify_video_timeline_widget.py`
+   (32, new), `verify_recordings_widget.py` (27, re-run clean after the extraction),
+   `verify_no_raw_qcombobox.py`, `verify_project_python_widgets.py`,
+   `verify_project_python_widget_staleness.py` (all re-run clean). Headless-verified
+   (no real decodable video there; duration/alignment math driven directly, matching
+   `verify_recordings_widget.py`'s own accepted limitation) **and placed live** (this
+   Desk was already open on this project, with a real in-progress DeskRecorder
+   session to test against via `desk_place_widget`'s seeded `state`): confirmed
+   real screen/camera/transcript data renders, aligns, and seeks correctly, and
+   confirmed the already-documented "an in-progress recording's MP4 has no `moov`
+   atom yet" limitation (`LEARNINGS.md`) applies here exactly as it does to
+   `recordings`/`video_player` -- not a bug in this widget. The live screenshot did
+   catch one real bug headless testing missed: a track's "measuring…"/"~" text,
+   painted at its own start position, landed directly on top of that row's fixed
+   label whenever that track defined the left edge of the span. Fixed by reserving
+   a `_LABEL_COLUMN_PX` column the time axis never starts left of; added a geometric
+   regression check for it. Ran the full `tests/verify/` suite (258 scripts): 3
+   unrelated pre-existing failures (`verify_shared_document_editor_base.py`,
+   `verify_speech_transcription.py` — both confirmed flaky, pass clean on a stashed
+   pre-change tree; `verify_widget_error_indicator.py` — failed on `OSError: No space
+   left on device`, this machine's `/` was at 100% capacity during the run, unrelated
+   to this change).
+
+   **Follow-up crash, reported by the user after the above:** `OverflowError: argument
+   3 overflowed` from `_TimelineRuler.paintEvent`'s playhead `drawLine`. Root cause:
+   the four pickers are independent by design, so nothing stops picking recordings
+   from very different real-world times -- a still-"measuring…" track's own start can
+   then land astronomically far outside the current (tiny) span, and `ms_to_x`'s
+   unclamped math turned that into a pixel coordinate past Qt's 32-bit int range for
+   `drawLine`/`drawText`. Confirmed directly (via `git stash` on a throwaway repro)
+   that this isn't just a catchable Python exception -- once `paintEvent` raises
+   partway through issuing `QPainter` commands, the C++ painting state is left
+   inconsistent and the whole process later aborts (`SIGABRT`) regardless of any
+   Python-level try/except, matching "we had a crash" rather than a logged error.
+   Fixed by clamping `ms_to_x`'s return value to `_SAFE_PX` (1,000,000 px either
+   side) -- the one choke point every caller (ticks, bars, "measuring…"/"~" text, the
+   playhead) computes its position through. New regression test in
+   `verify_video_timeline_widget.py` runs the repro in a **subprocess** (not inline),
+   since an inline try/except can't catch the pre-fix process abort either --
+   confirmed the new check fails cleanly (not a hard crash) against the pre-fix
+   code, and passes against the fix. Full `tests/verify/` suite (258 scripts)
+   re-run clean a second time (the 3 failures above did not recur -- confirms they
+   were flaky/environmental, not caused by this change). No slicing/moving (TODO
+   `aa42619`) or DSL (TODO `5e747da`) yet.
+
+5e747da. Design the video-compositing DSL that the video timeline widget's
+   editable mode (TODO `aa42619`) will write out: what it specifies (which
+   source is visible in which time range, inset position/scale/margin, which
+   audio track plays, cut points), its concrete shape (a new DSL, following
+   the "formalizing DSLs" direction parked in `PARKINGLOT.md`, vs. plain JSON
+   like the existing ad hoc `.desk_temp/composite-recording-config.json`, vs.
+   something else), and whether an edit should drive a compositor directly or
+   only ever emit the DSL for a separate render step. First check whether
+   anything already consumes a config shaped like
+   `composite-recording-config.json` — a repo-wide grep for
+   `camera_corner`/`composite-recording-config` as of 2026-11-23 found no
+   match in `src/`/`scripts/`, so it may be a one-off scratch artifact with no
+   real consumer, but confirm rather than assume before designing around it.
+   Write the design up in `design-docs/` before TODO `aa42619` is planned.
+   From the same parked idea as TODO `9493c8d`.
+
+aa42619. Video timeline widget, editable mode: on top of the read-only view
+   (TODO `9493c8d`), let pieces of the aligned video/audio be sliced and moved
+   on the timeline, writing out the compositing DSL designed in TODO
+   `5e747da` as the edit happens — the edit is the DSL program, not a
+   separate export step bolted on afterward. Design notes on timeline-control
+   feel: check `LEARNINGS.md`'s zoom-dependent native-control gotchas (a
+   native-style-painted control can visually desync from its own hit-region
+   once embedded in a zoomed `QGraphicsProxyWidget`) before building custom
+   slice/drag handles. Do after TODO `9493c8d` and TODO `5e747da`.

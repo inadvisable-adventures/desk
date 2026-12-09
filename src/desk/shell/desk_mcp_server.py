@@ -57,7 +57,7 @@ from typing import Any
 
 from claude_agent_sdk import McpSdkServerConfig, create_sdk_mcp_server, tool
 
-from desk import expert_registry, feedback_items, handoff_requests, hmsvc_call, pipeline_dsl, recorder_protocol, transcript_pool
+from desk import expert_registry, media_metadata, feedback_items, handoff_requests, hmsvc_call, pipeline_dsl, recorder_protocol, transcript_pool
 from desk.recorder_service import RecorderError
 from desk.expert_registry import ExpertRegistryError
 from desk.event_mediator import MediatedEvent
@@ -1013,6 +1013,59 @@ async def _recorder_control(args: dict[str, Any]) -> dict[str, Any]:
 
 
 @tool(
+    "desk_get_metadata",
+    "Read the Desk metadata tags of one media file: the `<file>.deskmetadata` JSON sidecar (see "
+    "tempui-media-metadata.md for the format and the standard tags such as 'audio', 'video', 'recording', "
+    "'transcript', 'key-terms'). Returns {path (absolute), filename, filesize (the file's current size), "
+    "metadata_filesize, stale, exists, metadata_file, tags}. `stale: true` means the file changed since the tags "
+    "were written, so they may describe different content. A file with no metadata is `exists: false` with empty "
+    "tags. `path` may be relative to the project. Optional `filesize` asserts the size you last saw.",
+    {
+        "type": "object",
+        "properties": {"path": {"type": "string"}, "filesize": {"type": "integer"}},
+        "required": ["path"],
+    },
+)
+async def _get_metadata(args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        result = await asyncio.to_thread(
+            media_metadata.get, args["path"], current_context.get_current_desk_directory(), args.get("filesize")
+        )
+    except media_metadata.MetadataError as e:
+        return _text_result(str(e), is_error=True)
+    return _text_result(json.dumps(result, indent=2))
+
+
+@tool(
+    "desk_set_metadata",
+    "Add or change Desk metadata tags on one media file (written to its `<file>.deskmetadata` sidecar, next to the "
+    "file when possible, else under .desk_temp/metadata). `tags` is an object of tag name -> any JSON value, merged "
+    "into the existing tags; a null value deletes that tag. Tag values are not type-checked, but follow the "
+    "documented shapes in tempui-media-metadata.md for the standard tag names. The metadata's recorded filesize is "
+    "updated to the file's current size; if the existing tags were stale (the file changed), they are dropped first "
+    "(`discarded_stale: true`). Optional `filesize` asserts the size you last saw (error if it differs). Returns "
+    "the same object as desk_get_metadata.",
+    {
+        "type": "object",
+        "properties": {"path": {"type": "string"}, "tags": {"type": "object"}, "filesize": {"type": "integer"}},
+        "required": ["path", "tags"],
+    },
+)
+async def _set_metadata(args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        result = await asyncio.to_thread(
+            media_metadata.set_tags,
+            args["path"],
+            args["tags"],
+            current_context.get_current_desk_directory(),
+            args.get("filesize"),
+        )
+    except media_metadata.MetadataError as e:
+        return _text_result(str(e), is_error=True)
+    return _text_result(json.dumps(result, indent=2))
+
+
+@tool(
     "desk_read_transcript",
     "Read transcribed speech from the shared transcript pool (written while DeskRecorder's 'transcribe' feature "
     "runs). With no `session`, lists the sessions, newest last. With a `session`, returns its segments, the latest "
@@ -1757,6 +1810,8 @@ _TOOLS = [
     _recorder_status,
     _recorder_control,
     _read_transcript,
+    _get_metadata,
+    _set_metadata,
     _raise_event,
     _wait_for_event,
     _create_handoff_request,

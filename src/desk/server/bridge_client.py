@@ -194,6 +194,25 @@ BRIDGE_CLIENT_TEMPLATE = """
         );
       },
     },
+    // metadata (TODO c8a362c): requires the "metadata" capability. Tags stored in a
+    // `<file>.deskmetadata` file for one media file (format: tempui-media-metadata.md).
+    // get(path, opts) -> { path, filename, filesize, metadata_filesize, stale, exists,
+    // metadata_file, tags }; set(path, tags, opts) merges `tags` (a null value deletes
+    // that tag) and returns the same shape. `path` may be relative to the desk
+    // directory; opts.filesize, if given, asserts the file's current size (a mismatch
+    // is an error). Tag values are untyped.
+    metadata: {
+      get: (path, opts) =>
+        call(
+          "GET",
+          "/api/bridge/metadata/get?path=" + encodeURIComponent(path) +
+            (opts && opts.filesize != null ? "&filesize=" + opts.filesize : ""),
+        ),
+      set: (path, tags, opts) =>
+        call("POST", "/api/bridge/metadata/set", {
+          path, tags, ...(opts && opts.filesize != null ? { filesize: opts.filesize } : {}),
+        }),
+    },
     hmsvc: {
       list: () => call("GET", "/api/bridge/hmsvc/list"),
       logs: (name, limit) =>

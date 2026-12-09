@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import QApplication, QComboBox, QLabel  # noqa: E402
 
 app = QApplication(sys.argv)
 
+from desk import audio_waveform  # noqa: E402
 from desk import transcript_pool as pool  # noqa: E402
 from desk.recorder_service import RecorderService  # noqa: E402
 from desk.shell import current_context  # noqa: E402
@@ -165,6 +166,69 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     with wave.open(str(repair_path), "rb") as wav_file:
         check("the WAV header now carries the real rate", wav_file.getframerate() == true_rate)
+
+    # -- waveform preview + live playhead dragging (TODO 67fb7cd) -----------
+    w._list.setCurrentRow(row_for_name(repair_path.name))
+    check("selecting an audio recording shows the waveform page", w._media_stack.currentIndex() == 1)
+    check("waveform peaks were computed for a real WAV", bool(w._waveform_view._peaks))
+    peaks_before = w._waveform_view._peaks
+    current_before = w._current
+
+    # Simulate the periodic refresh() timer firing while this recording
+    # is still selected and nothing on disk changed: it rebuilds
+    # self._list from scratch (brand new Entry objects) and re-selects
+    # the same row via setCurrentRow(), which (with signals not
+    # blocked at that point) re-fires _on_selection_changed just like a
+    # genuinely new selection would. Before this fix, that fell into
+    # the same reload path as a real new selection: recomputing the
+    # waveform, resetting playback to position 0, and blanking a
+    # paused video frame, every ~10s. Checked via object identity, not
+    # value equality, for the peaks: a reload always builds a brand
+    # new list even when the file's bytes are unchanged, but a skip
+    # leaves the very same list object alone.
+    w.refresh()
+    check(
+        "refresh() rebuilds with a new (but equal) Entry object for the same selection",
+        w._current is not current_before and w._current == current_before,
+    )
+    check(
+        "...and that unchanged re-selection doesn't reload it (same peaks object)",
+        w._waveform_view._peaks is peaks_before,
+    )
+
+    # A genuinely changed entry (e.g. a different mtime after a repair)
+    # must still reload -- Entry equality includes timestamp_ms.
+    changed_entry = module.Entry(
+        w._current.kind, w._current.name, w._current.timestamp_ms + 1, w._current.path, w._current.session
+    )
+    w._show_entry(changed_entry)
+    check(
+        "an entry with a different timestamp_ms still reloads (new peaks object)",
+        w._waveform_view._peaks is not peaks_before and w._current == changed_entry,
+    )
+
+    # Live playhead dragging: the slider's own sliderMoved (fired
+    # continuously while dragging) and the waveform's own
+    # seek_requested (press/drag anywhere on it) are both wired to a
+    # live-seek handler, not just a final seek on release.
+    check("the slider's live-drag signal is wired up", w._slider.receivers(w._slider.sliderMoved) > 0)
+    check("the waveform's own drag-to-seek signal is wired up", w._waveform_view.receivers(w._waveform_view.seek_requested) > 0)
+
+    view = module._WaveformView()
+    view.resize(200, 60)
+    check("with no duration set, position math degenerates to 0", view._ms_at_x(50) == 0)
+    view.set_duration(10_000)
+    check("with no peaks known, the view's left edge maps to position 0 (plain linear fallback)", view._ms_at_x(0) == 0)
+    check("...the right edge to the full duration", view._ms_at_x(200) == 10_000)
+    check("...and the midpoint to half the duration", view._ms_at_x(100) == 5_000)
+
+    # TODO 5b2daf2: once real peaks are known, a click snaps to the
+    # clicked bucket's own recorded offset_ms, not a linear
+    # interpolation -- "clicking on/near a peak... doesn't always
+    # result in syncing to that point", per the user's own report.
+    view.set_peaks([audio_waveform.Peak(0.5, 1234), audio_waveform.Peak(0.9, 8765)])
+    check("clicking in the first bucket's pixel column snaps to its own real peak offset, not a linear guess", view._ms_at_x(40) == 1234)
+    check("clicking in the second bucket's pixel column snaps to its own real peak offset", view._ms_at_x(150) == 8765)
 
     # an entry with no real WAV/sidecar behind it (the garbage-bytes
     # fixture from above) reports a clean error instead of raising

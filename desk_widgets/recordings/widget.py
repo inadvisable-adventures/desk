@@ -1,8 +1,10 @@
 """Recordings: lists DeskRecorder's own finished output -- screen/camera
 videos, standalone audio recordings (desk.recorder_app.features
 .AudioFeature), and transcript sessions (desk.transcript_pool) -- and
-previews whichever one is selected: video/audio playback for a
-recording, the timestamped transcript text for a session.
+previews whichever one is selected: video playback (with the current
+frame always visible, even paused) for a video recording, a full
+-file waveform with a draggable playback cursor for an audio
+recording, or the timestamped transcript text for a session.
 
 Browses what has already been recorded; it doesn't control recording
 itself (that's widgets/recorder/widget.py, which only ever shows the
@@ -30,11 +32,9 @@ import os
 os.environ.setdefault("QT_MEDIA_BACKEND", "darwin")
 
 import logging  # noqa: E402
-from dataclasses import dataclass  # noqa: E402
-from pathlib import Path  # noqa: E402
 
-from PyQt6.QtCore import QPoint, QSizeF, Qt, QTimer, QUrl  # noqa: E402
-from PyQt6.QtGui import QImage, QPainter  # noqa: E402
+from PyQt6.QtCore import QPoint, QPointF, QSizeF, Qt, QTimer, QUrl, pyqtSignal  # noqa: E402
+from PyQt6.QtGui import QImage, QPainter, QPen  # noqa: E402
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink  # noqa: E402
 from PyQt6.QtWidgets import (  # noqa: E402
     QHBoxLayout,
@@ -50,7 +50,7 @@ from PyQt6.QtWidgets import (  # noqa: E402
     QWidget,
 )
 
-from desk import audio_repair, transcript_pool
+from desk import audio_repair, audio_waveform, recording_catalog, transcript_pool
 from desk.geometry import fit_rect
 from desk.recorder_service import RecorderError, RecorderService
 from desk.shell import current_context
@@ -61,19 +61,22 @@ logger = logging.getLogger(__name__)
 
 REFRESH_INTERVAL_MS = 10_000
 KIND_LABELS = {"screen": "Screen", "camera": "Camera", "audio": "Audio", "transcript": "Transcript"}
-# DeskRecorder's own recordings-dir naming (desk.recorder_service.start):
-# "<feature>-<stamp>.<ext>". Transcript sessions live separately, in the
-# transcript pool, keyed by session id rather than a file in this dir.
-_RECORDING_GLOBS = (("screen-*.mp4", "screen"), ("camera-*.mp4", "camera"), ("audio-*.wav", "audio"))
-
-
-@dataclass(frozen=True)
-class Entry:
-    kind: str  # "screen" | "camera" | "audio" | "transcript"
-    name: str  # filename (recordings) or session id (transcript)
-    timestamp_ms: int
-    path: Path | None  # set for screen/camera/audio
-    session: str | None  # set for transcript
+# A fixed bucket count rather than video_timeline/widget.py's own
+# pixels-per-bucket (it computes lazily at paint time, once its bar's
+# real on-screen width is known; this widget computes once up front,
+# in `_show_entry`, before the waveform view is necessarily laid out
+# to its final size yet) -- `_WaveformView.paintEvent` divides whatever
+# width it has by `len(peaks)`, so any fixed count just stretches to
+# fit; 400 is comfortably more resolution than this pane is ever drawn
+# at.
+_WAVEFORM_BUCKET_COUNT = 400
+# Entry/scan moved to desk.recording_catalog (TODO 9493c8d) so
+# desk_widgets/video_timeline/widget.py can share this logic instead of
+# a third hand-rolled copy; kept as aliases here so the rest of this
+# module (and anything else referencing Entry by its old home) needs no
+# further change.
+Entry = recording_catalog.Entry
+_scan = recording_catalog.scan
 
 
 def _format_ms(ms: int) -> str:
@@ -83,36 +86,6 @@ def _format_ms(ms: int) -> str:
     if hours:
         return f"{hours}:{minutes:02d}:{seconds:02d}"
     return f"{minutes}:{seconds:02d}"
-
-
-def _scan(service: RecorderService) -> list[Entry]:
-    """Newest first. Both halves (files, transcript sessions) are
-    independently optional -- a Desk with no current directory raises
-    `RecorderError` from either `recordings_dir()` or `pool_dir()`, in
-    which case that half just contributes nothing rather than failing
-    the whole scan."""
-    entries: list[Entry] = []
-    try:
-        recordings_dir = service.recordings_dir()
-    except RecorderError:
-        recordings_dir = None
-    if recordings_dir is not None:
-        for pattern, kind in _RECORDING_GLOBS:
-            for path in recordings_dir.glob(pattern):
-                try:
-                    timestamp_ms = int(path.stat().st_mtime * 1000)
-                except OSError:
-                    continue
-                entries.append(Entry(kind, path.name, timestamp_ms, path, None))
-    try:
-        pool = service.pool_dir()
-    except RecorderError:
-        pool = None
-    if pool is not None:
-        for info in transcript_pool.list_sessions(pool):
-            entries.append(Entry("transcript", info.session, info.modified_ms, None, info.session))
-    entries.sort(key=lambda e: e.timestamp_ms, reverse=True)
-    return entries
 
 
 class _VideoSurface(QWidget):
@@ -148,6 +121,94 @@ class _VideoSurface(QWidget):
         painter.drawImage(target, self._image)
 
 
+class _WaveformView(QWidget):
+    """An audio recording's own preview surface, parallel to
+    `_VideoSurface` above: the *whole* file's waveform (not a short
+    window -- TODO `67fb7cd`), painted from `desk.audio_waveform
+    .compute_peaks`' peak-per-bucket data, plus a vertical line marking
+    the current playback position. Pressing or dragging anywhere here
+    seeks there immediately (`seek_requested`, emitted continuously
+    while the mouse button is held -- not just on release), the same
+    live-playhead-dragging behavior `RecordingsWidget` also wires up
+    for its existing slider.
+
+    Each peak is drawn at (and a click near it seeks to) its own real
+    `offset_ms` (TODO `5b2daf2`, originally reported against
+    `desk_widgets/video_timeline/widget.py`'s own identical copy of
+    this class), not a bucket index's nominal slot -- see
+    `desk.audio_waveform.Peak`'s own docstring for why that matters."""
+
+    seek_requested = pyqtSignal(int)  # position in ms
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self._peaks: list[audio_waveform.Peak] | None = None
+        self._duration_ms = 0
+        self._position_ms = 0
+
+    def set_peaks(self, peaks: "list[audio_waveform.Peak] | None") -> None:
+        self._peaks = peaks
+        self.update()
+
+    def set_duration(self, duration_ms: int) -> None:
+        self._duration_ms = max(0, duration_ms)
+        self.update()
+
+    def set_position(self, position_ms: int) -> None:
+        self._position_ms = max(0, position_ms)
+        self.update()
+
+    def clear(self) -> None:
+        self._peaks = None
+        self._duration_ms = 0
+        self._position_ms = 0
+        self.update()
+
+    def _ms_at_x(self, x: float) -> int:
+        """A click's own ms, for seeking. Snaps to the clicked bucket's
+        own recorded peak offset (TODO `5b2daf2`) when real peaks are
+        known, rather than a generic linear interpolation -- see this
+        class's own docstring."""
+        if self._duration_ms <= 0 or self.width() <= 0:
+            return 0
+        fraction = min(1.0, max(0.0, x / self.width()))
+        if self._peaks:
+            index = min(len(self._peaks) - 1, int(fraction * len(self._peaks)))
+            return self._peaks[index].offset_ms
+        return round(fraction * self._duration_ms)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._duration_ms > 0:
+            self.seek_requested.emit(self._ms_at_x(event.position().x()))
+
+    def mouseMoveEvent(self, event) -> None:
+        if event.buttons() & Qt.MouseButton.LeftButton and self._duration_ms > 0:
+            self.seek_requested.emit(self._ms_at_x(event.position().x()))
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), Qt.GlobalColor.black)
+        width, height = self.width(), self.height()
+        mid_y = height / 2
+        if self._peaks and self._duration_ms > 0:
+            painter.setPen(QPen(Qt.GlobalColor.green, 1))
+            for peak in self._peaks:
+                # Drawn at its own real timestamp (TODO `5b2daf2`), not
+                # at a bucket index's nominal slot -- see this class's
+                # own docstring.
+                x = (peak.offset_ms / self._duration_ms) * width
+                half_height = max(1.0, peak.value * mid_y)
+                painter.drawLine(QPointF(x, mid_y - half_height), QPointF(x, mid_y + half_height))
+        elif self._duration_ms > 0:
+            painter.setPen(Qt.GlobalColor.gray)
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "(no waveform available)")
+        if self._duration_ms > 0:
+            x = (self._position_ms / self._duration_ms) * width
+            painter.setPen(QPen(Qt.GlobalColor.red, 2))
+            painter.drawLine(QPointF(x, 0), QPointF(x, height))
+
+
 class RecordingsWidget(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -178,7 +239,20 @@ class RecordingsWidget(QWidget):
         left_container.setMaximumWidth(280)
 
         # -- preview pane: media (video/audio) or transcript text, one at a time --
+        # The media pane itself switches between the video surface (screen/
+        # camera) and the waveform view (audio) -- `_media_stack`, nested
+        # inside the outer `_preview_stack` below, which switches between
+        # this whole media pane and the transcript view. Both media kinds
+        # share one transport bar (play button, slider, time label).
         self._video_surface = _VideoSurface()
+        self._waveform_view = _WaveformView()
+        self._waveform_view.seek_requested.connect(self._on_seek_requested)
+        self._media_stack = QStackedLayout()
+        self._media_stack.addWidget(self._video_surface)  # index 0
+        self._media_stack.addWidget(self._waveform_view)  # index 1
+        media_visual = QWidget()
+        media_visual.setLayout(self._media_stack)
+
         self._player = QMediaPlayer(self)
         self._audio_output = QAudioOutput(self)
         self._player.setVideoSink(self._video_surface.sink)
@@ -195,6 +269,7 @@ class RecordingsWidget(QWidget):
         self._slider.setRange(0, 0)
         self._slider.setEnabled(False)
         self._slider.sliderPressed.connect(self._on_slider_pressed)
+        self._slider.sliderMoved.connect(self._on_seek_requested)  # live seek while dragging
         self._slider.sliderReleased.connect(self._on_slider_released)
         self._time_label = QLabel("0:00 / 0:00")
         self._time_label.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
@@ -207,7 +282,7 @@ class RecordingsWidget(QWidget):
         media_pane = QWidget()
         media_layout = QVBoxLayout(media_pane)
         media_layout.setContentsMargins(0, 0, 0, 0)
-        media_layout.addWidget(self._video_surface, 1)
+        media_layout.addWidget(media_visual, 1)
         media_layout.addLayout(transport)
 
         self._transcript_view = QPlainTextEdit()
@@ -293,6 +368,23 @@ class RecordingsWidget(QWidget):
         self._show_entry(entry)
 
     def _show_entry(self, entry: "Entry | None") -> None:
+        if entry is not None and entry == self._current:
+            # Already showing this exact recording -- most commonly the
+            # periodic `refresh()` (every REFRESH_INTERVAL_MS) rebuilding
+            # `self._list` from scratch and re-selecting the same row.
+            # `Entry` is a frozen dataclass (structural `==`, including
+            # `timestamp_ms`), so this only short-circuits a genuinely
+            # unchanged re-selection -- a real on-disk change (e.g.
+            # `_repair_sample_rate`'s WAV rewrite, or a transcript
+            # session gaining a new segment) changes `timestamp_ms` and
+            # still falls through below. Without this, every selection
+            # fell into the same setSource()/clear() path as a brand new
+            # one, which restarts playback from position 0 and blanks
+            # the video frame -- so a recording could never play for
+            # longer than ~10s uninterrupted, and a paused frame went
+            # blank on the next tick (TODO 67fb7cd).
+            self._current = entry
+            return
         self._current = entry
         if entry is None:
             self._show_placeholder()
@@ -305,10 +397,16 @@ class RecordingsWidget(QWidget):
         else:
             self._preview_stack.setCurrentIndex(0)
             self._video_surface.clear()
+            self._waveform_view.clear()
             self._player.setSource(QUrl.fromLocalFile(str(entry.path)))
             self._play_button.setEnabled(True)
             self._slider.setEnabled(True)
             self._detail_label.setText(f"{KIND_LABELS[entry.kind]}: {entry.path}")
+            if entry.kind == "audio":
+                self._media_stack.setCurrentIndex(1)
+                self._waveform_view.set_peaks(audio_waveform.compute_peaks(entry.path, _WAVEFORM_BUCKET_COUNT))
+            else:
+                self._media_stack.setCurrentIndex(0)
 
     # -- context menu --------------------------------------------------------
 
@@ -352,8 +450,10 @@ class RecordingsWidget(QWidget):
     def _show_placeholder(self) -> None:
         self._current = None
         self._preview_stack.setCurrentIndex(0)
+        self._media_stack.setCurrentIndex(0)
         self._player.stop()
         self._video_surface.clear()
+        self._waveform_view.clear()
         self._play_button.setEnabled(False)
         self._slider.setEnabled(False)
         self._slider.setRange(0, 0)
@@ -386,11 +486,13 @@ class RecordingsWidget(QWidget):
 
     def _on_duration_changed(self, duration_ms: int) -> None:
         self._slider.setRange(0, duration_ms)
+        self._waveform_view.set_duration(duration_ms)
         self._update_time_label()
 
     def _on_position_changed(self, position_ms: int) -> None:
         if not self._slider_being_dragged:
             self._slider.setValue(position_ms)
+        self._waveform_view.set_position(position_ms)
         self._update_time_label()
 
     def _update_time_label(self) -> None:
@@ -402,6 +504,16 @@ class RecordingsWidget(QWidget):
     def _on_slider_released(self) -> None:
         self._slider_being_dragged = False
         self._player.setPosition(self._slider.value())
+
+    def _on_seek_requested(self, position_ms: int) -> None:
+        """Live playhead dragging (TODO 67fb7cd): the slider's own
+        `sliderMoved` (fired continuously while dragging, unlike
+        `sliderReleased`) and `_WaveformView.seek_requested` (pressing
+        or dragging anywhere on the waveform) both land here and seek
+        immediately, so the video frame / waveform cursor / time label
+        all track the drag live instead of only jumping once on
+        release."""
+        self._player.setPosition(position_ms)
 
     def _on_player_error(self, error: QMediaPlayer.Error, error_string: str) -> None:
         if error != QMediaPlayer.Error.NoError:

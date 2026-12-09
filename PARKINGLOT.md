@@ -766,6 +766,83 @@ This file captures thoughts and TODO items that arise during work on other thing
   rather than a scoped task; likely worth deciding before sinking
   effort into fixing the terminal-hosting issues piecemeal.
 
+- **Video Timeline: placing an instance against a large, real
+  recordings directory may hang Desk's whole GUI thread (unconfirmed
+  root cause, found live while implementing TODO `9a5c105`)**
+
+  While live-verifying the sessions feature, placing a fresh Video
+  Timeline instance against this project's own `.desk_temp/recordings/`
+  -- by that point 67 real files, ~2.7 GB, accumulated over a single
+  long session's worth of testing and actual recorder use -- left
+  every `mcp__desk__*` call (`desk_reveal_widget`,
+  `desk_screenshot_widget`, `desk_list_widget_instances`) returning
+  `GuiBridge: GUI thread did not respond in time` for several minutes
+  straight, with **no crash and no new `desk.log` activity at all**
+  -- not confirmed as a permanent deadlock (no force-quit was tried)
+  but well past the kind of delay a slow-but-working construction
+  would produce (the same widget's earlier live checks, against a
+  handful of files, resolved within ~20s).
+
+  **Not root-caused** -- parking the finding rather than guessing at a
+  fix under time pressure. Leading, unconfirmed hypothesis:
+  `VideoTimelineWidget._build_file_track` spins up one `QMediaPlayer`
+  per file-kind recording with no limit, batching, or cap at all,
+  every `refresh()` for any entry not already in `self._cache` --
+  fine at the few-files scale every test fixture and the first two
+  live checks (TODO `ffe443b`/`73bf5ee`) used, but this is the first
+  time it ran against real, accumulated, at-scale data, and 60+
+  concurrent `QMediaPlayer`s opening real files (several large) is
+  exactly the kind of load this same widget's own `LEARNINGS.md`
+  entries already flag `QMediaPlayer` as fragile under (the close-hang
+  workaround, and the separate `.play()`-for-a-thumbnail segfault
+  found earlier in this same TODO's own work, just above). The
+  session filter added in `9a5c105` does **not** help here even when a
+  session is active -- `refresh()` still builds (and duration-probes)
+  a `Track` for *every* scanned entry before filtering the result, so
+  picking a narrow session doesn't reduce how many players get spun up.
+
+  Worth investigating properly before the next change to this widget,
+  not just patched reactively: confirm whether it's really the
+  duration-probing players (vs. something else -- the scan, the
+  waveform computation, a specific pathological file), then either cap
+  how many duration-probes run concurrently (a small queue/batch
+  instead of all-at-once), skip probing entries a cheap pre-filter
+  (`effective_start_ms` alone, no player needed) can already tell
+  won't overlap the active session, or both.
+
+- **A safe way to grab a single still frame from a video file, for the
+  Video Timeline widget's bar thumbnails (TODO `73bf5ee`)**
+
+  The user asked for a first/last-frame thumbnail in each screen/
+  camera bar once it's wide enough to show one. Implemented the
+  capture/cache/paint coordination logic (`VideoTimelineWidget
+  ._on_thumbnail_frame`, tested against a synthetic frame), but never
+  wired it to anything live: confirmed directly, twice, that calling
+  `.play()` on a real `QMediaPlayer` purely to get one frame out of a
+  `QVideoSink` is not safe in this environment. A small (~2 MB,
+  several-minute) real screen recording delivered **zero** frames
+  after 6+ real seconds of genuinely-advancing, healthy playback
+  (`position()` climbing, `mediaStatus()` `BufferedMedia` -- not
+  hung, just never reaching the sink), and a larger (~140 MB) real
+  screen recording **segfaulted the whole process** under the
+  identical setup -- a hard native crash, not a Python exception
+  anything here could catch, confirmably worse than the already
+  -documented `QMediaPlayer` close-hang this same widget already
+  guards against elsewhere. Neither backend (`darwin` vs. default)
+  nor a `play()`-then-pause vs. `pause()`-then-`seek(0)` approach
+  avoided it in quick testing. Shipped without the feature rather than
+  with a confirmed crash path; the dead-but-tested coordination logic
+  is ready to wire back up once there's an actual safe frame source.
+
+  Leading candidate, not yet tried: a separate-process snapshot (
+  `ffmpeg -i <path> -frames:v 1 ...` or similar), the same "managed
+  external subprocess" direction already parked elsewhere in this file
+  (the non-Desk-service-dependency item) for a different reason --
+  isolating a native-library crash in its own process rather than
+  risking the one hosting the whole GUI. Worth designing together with
+  that item rather than as a one-off special case just for this
+  widget.
+
 - **PDF viewer**
 
   A widget for viewing PDF files.
@@ -773,12 +850,6 @@ This file captures thoughts and TODO items that arise during work on other thing
 - **Pixel editor**
 
   A widget for pixel-art/raster image editing.
-
-- **Nonlinear soundtrack/video editor with associated tight-bound per-audio-track transcript**
-
-  An editor for audio/video, non-linear (not a simple single-timeline
-  cut tool), with a transcript kept tightly bound to its own audio
-  track.
 
 - **Hexsheet tools, and generalizing them to work for tables too**
 

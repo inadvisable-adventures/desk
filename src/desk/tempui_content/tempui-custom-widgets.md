@@ -693,6 +693,12 @@ built for genuine cross-widget signaling:
   records the user's microphone, screen or camera** (`"audio"` is just the
   microphone, saved on its own): declare `recorder` only for a widget whose
   job is that, and show when it is recording.
+- `desk.metadata.get(path, opts)` / `.set(path, tags, opts)` (capability `metadata`) — read and write the
+  **tags** stored in a media file's `<file>.deskmetadata` sidecar (duration and format, when a recording
+  started, a transcript, key terms...). Both return `{ path, filename, filesize, metadata_filesize, stale,
+  exists, metadata_file, tags }`; `set` merges and a `null` tag value deletes. Tag values are not
+  type-checked. Python code uses `desk.media_metadata` and agents `desk_get_metadata` /
+  `desk_set_metadata`. Format, staleness rules and the standard tags: `tempui-media-metadata.md`.
 - `desk.transcripts.list()` / `.read(session, opts)` (capability
   `transcripts`) — read the shared **transcript pool** that transcription
   writes, so any number of widgets can show or use what was said. `list()` →
