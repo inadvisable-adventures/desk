@@ -26,7 +26,7 @@ from PyQt6.QtWidgets import (
 )
 
 from desk.file_watch import SingleFileWatcher
-from desk.persisted_path import resolve_persisted_path
+from desk.persisted_path import persist_path, resolve_persisted_path
 from desk.shell import current_context
 
 logger = logging.getLogger(__name__)
@@ -402,7 +402,7 @@ class EditorWidget(QWidget):
     # -- widget-local storage (TODO fb76057/02eda20) ---------------------
 
     def get_widget_local_storage(self) -> dict:
-        return {"path": str(self._current_path)} if self._current_path else {}
+        return {"path": persist_path(self._current_path)} if self._current_path else {}
 
     def set_widget_local_storage(self, data: dict) -> None:
         path = resolve_persisted_path(data.get("path"))

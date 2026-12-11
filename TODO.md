@@ -12197,7 +12197,7 @@ c4ef727. New `desk_ask_desk_expert` MCP tool: takes one string, places a new Cla
    doc's inter-widget bullet and `tempui-agent-events.md`, tag `events: bare signal or payload, file
    past 1 KB #504112` + entry, `verify_events_payload_or_file_callout.py`.
 
-d16c5eb. Audit every built-in widget (all of `widgets/*/`) so it persists only project-relative
+d16c5eb. COMPLETED: Audit every built-in widget (all of `widgets/*/`) so it persists only project-relative
    paths in its saved state, never absolute ones, so a `.desk` file (and a view template, see the
    `PARKINGLOT.md` item on `.desk` vs `.desk_temp/`) stays portable between checkouts and machines.
    Prioritized on request. The Markdown widget is the known offender: it at least sometimes stores an
@@ -12214,6 +12214,8 @@ d16c5eb. Audit every built-in widget (all of `widgets/*/`) so it persists only p
    (4) a verify script that fails if a widget's saved state contains an absolute path for a file
    inside the project. Not agent-visible unless a widget's documented state format changes; if
    one does, mint a changelog tag + entry.
+
+   [planned: persisted-paths-project-relative.md (COMPLETED)]
 
 284bfbd. Deprecation scan: detect tombstoned API usage in widget source before it
    runs (piece 4 of TODO `df8138a`; see `design-docs/deprecation-process.md`).

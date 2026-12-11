@@ -23,7 +23,7 @@ from PyQt6.QtWidgets import (
 
 from desk.file_watch import SingleFileWatcher
 from desk.mermaid import MermaidParseError, detect_diagram_kind, parse as parse_mermaid
-from desk.persisted_path import resolve_persisted_path
+from desk.persisted_path import persist_path, resolve_persisted_path
 from desk.shell import current_context
 from desk.shell.qt_controls.painted_branches import PaintedBranchTreeWidget
 from desk.svg_view import SvgView
@@ -656,7 +656,7 @@ class MarkdownWidget(QWidget):
         # fresh from the tempui file itself on every reload, so
         # persisting a path here would be actively wrong, not just
         # redundant.
-        return {"path": str(self._current_path)} if self._current_path else {}
+        return {"path": persist_path(self._current_path)} if self._current_path else {}
 
     def set_widget_local_storage(self, data: dict) -> None:
         path = resolve_persisted_path(data.get("path"))

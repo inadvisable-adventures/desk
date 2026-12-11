@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import QLabel, QPlainTextEdit, QVBoxLayout, QWidget
 
 from desk.file_type_registry import looks_like_text_file
 from desk.git_utils import find_git_root
-from desk.persisted_path import resolve_persisted_path
+from desk.persisted_path import persist_path, resolve_persisted_path
 
 BINARY_MESSAGE = "(binary file, no diff)"
 NO_DIFF_MESSAGE = "(no differences from the last commit)"
@@ -111,7 +111,7 @@ class GitDiffWidget(QWidget):
     # -- widget-local storage (TODO fb76057/02eda20) ---------------------
 
     def get_widget_local_storage(self) -> dict:
-        return {"path": str(self._path)} if self._path else {}
+        return {"path": persist_path(self._path)} if self._path else {}
 
     def set_widget_local_storage(self, data: dict) -> None:
         path = resolve_persisted_path(data.get("path"))
